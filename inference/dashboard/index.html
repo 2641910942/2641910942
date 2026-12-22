@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HyperFlare · 推理控制台</title>
+<style>
+:root{color-scheme:dark;--bg:#090d14;--card:#111822;--edge:#232e3d;--ink:#ecf3fc;--muted:#8999ae;--mint:#46e1ba;--blue:#60a7ff;--violet:#b099ff;--gold:#ffbd68}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);font:14px/1.5 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC",sans-serif;color:var(--ink);font-variant-numeric:tabular-nums}
+button,input,select{font:inherit;color:inherit}
+button,select{cursor:pointer}
+button{color:#c2ccdb;border:1px solid #2b3748;background:#161e2a;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:8px 13px;font-size:13px;white-space:nowrap}
+button:hover{color:#fff;background:#233144}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--mint)}
+svg{vertical-align:middle;flex:none}
+h1,h2,h3,p{margin:0}
+h1{font-size:23px;letter-spacing:.2px;font-weight:650}
+h2{font-size:15px;letter-spacing:.35px;font-weight:600}
+small,.sub{font-size:12px;color:var(--muted)}
+.wide,.flex,.row,.pair,.actions,nav button,.label{display:flex;align-items:center;gap:10px}
+.wide,.pair{justify-content:space-between}
+.side{position:fixed;inset:0 auto 0 0;width:202px;display:flex;flex-flow:column;background:#0d121b;border-right:1px solid #202935;padding:24px 15px;overflow:auto}
+.logo{padding:0 5px 32px;display:flex;align-items:center;gap:9px;letter-spacing:-.65px;font-size:21px;font-weight:700}
+.logo svg{filter:drop-shadow(0 0 12px #24efc52a)}
+.eyebrow{font-size:11px;color:#75869c;letter-spacing:1.7px;margin:0 10px 10px;font-weight:600}
+nav{display:grid;gap:5px}
+nav button{border:none;background:transparent;width:100%;font-size:14px;justify-content:start;padding:12px 14px;color:#99a9bd;gap:13px;text-align:left}
+nav button.on{background:#122c2e;color:var(--mint);font-weight:600}
+nav .count{font-size:11px;color:#b2c5d9;background:#1c2736;border-radius:6px;padding:1px 7px;margin-left:auto}
+.side hr{border:0;border-top:1px solid #1e2836;margin:21px 6px}
+#host{margin-top:auto;padding:26px 9px 4px}
+#host .row{margin-bottom:16px}
+.meter{background:#253041;height:6px;border-radius:4px;overflow:hidden}
+.meter i{display:block;height:100%;border-radius:4px}
+#host .meter{height:5px;margin:7px 0 16px}
+#host .pair{font-size:12px;gap:3px;color:var(--muted)}
+#host b{color:#cbd6e4;font-weight:500}
+#host .foot{font-size:11px;color:#708095;line-height:1.9}
+main{margin-left:202px;padding:25px 30px 32px;max-width:1960px}
+header{gap:16px;margin-bottom:21px}
+header .sub{margin-top:6px;font-size:13px}
+.actions{gap:8px;flex-wrap:wrap}
+.primary{background:var(--mint);color:#071d19;border-color:transparent;font-weight:600}
+.primary:hover{background:#77edd2;color:#071d19}
+.ghost{background:none;border:0;padding:3px;color:var(--muted);font-size:12px}
+.badge{font-size:11px;line-height:20px;padding:0 7px;border-radius:5px;color:var(--color,var(--mint));background:color-mix(in srgb,var(--color,var(--mint)) 10%,transparent);font-weight:500;white-space:nowrap}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:var(--color,var(--mint));box-shadow:0 0 8px color-mix(in srgb,var(--color,var(--mint)) 40%,transparent);margin-right:6px;vertical-align:1px}
+.card{background:var(--card);border:1px solid var(--edge);border-radius:13px;min-width:0}
+.stats,.cols,.halves,.details{display:grid;gap:15px;margin-bottom:15px}
+.stats{grid-template-columns:repeat(4,minmax(0,1fr))}
+.stat{padding:16px 18px 0;position:relative;overflow:hidden;min-height:144px;background:linear-gradient(112deg,#141d2a,#111822)}
+.stat .label{font-size:13px;color:#b6c3d4;gap:8px}
+.stat .label svg{color:var(--color)}
+.stat strong{font:600 clamp(25px,2.25vw,38px)/1.24 Inter,Arial,sans-serif;letter-spacing:-.9px}
+.stat .num{margin:10px 0 3px}
+.stat small{position:relative;z-index:2}
+.stat .num small{margin-left:7px;font-size:13px}
+.stat .spark{height:36px;width:100%;display:block;margin-top:0}
+.cols{grid-template-columns:minmax(0,1.94fr) minmax(304px,1fr)}
+.halves{grid-template-columns:minmax(0,1.05fr) minmax(0,1fr)}
+.pad{padding:18px 20px}
+.title{min-height:29px;gap:6px}
+.legend{font-size:12px;gap:16px;margin:12px 0 10px;color:#bdcadb;flex-wrap:wrap}
+.legend .dot{box-shadow:none;border-radius:2px;width:9px;height:9px;margin-right:5px}
+.legend b{color:var(--color);font-size:13px;font-weight:600;margin-left:5px}
+.tabs{display:flex;background:#0b111b;border:1px solid #233042;padding:3px;border-radius:8px}
+.tabs button{padding:3px 10px;border:0;border-radius:5px;background:none;font-size:11px;color:#899ab1}
+.tabs .on{color:#eef6ff;background:#263347}
+.plot{position:relative;height:206px}
+.plot canvas{display:block;width:100%;height:100%;cursor:crosshair}
+#tip{pointer-events:none;position:absolute;background:#1d2a3c;border:1px solid #34465c;border-radius:8px;padding:9px 12px;font-size:12px;z-index:3;box-shadow:0 5px 20px #0004;line-height:1.8}
+.cache{display:flex;flex-direction:column;justify-content:space-between;gap:14px}
+.cache .big{font-size:22px;font-weight:650}
+.cache .big small{font-weight:400}
+.cache .meter{height:9px;border-radius:3px;margin-top:9px;mask:repeating-linear-gradient(to right,#000 0 calc(2.5% - 2px),transparent calc(2.5% - 2px) 2.5%)}
+.cache .pair{font-size:13px}
+.cache .pair b{font-size:13px;font-weight:500}
+.cache .mini{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-top:13px;border-top:1px solid var(--edge)}
+.cache .mini div+div{padding-left:16px;border-left:1px solid var(--edge)}
+.cache .mini b{display:block;font-size:18px;margin-top:3px}
+.tablewrap{overflow:auto}
+table{font:13px/1.5 Inter,Arial,"Noto Sans CJK SC",sans-serif;border-collapse:collapse;width:100%;white-space:nowrap;text-align:right}
+th{font-size:12px;color:var(--muted);font-weight:400;text-align:right;padding:10px 9px}
+td{padding:10px 9px;color:#cbd6e4;border-top:1px solid #202a38}
+th:first-child,td:first-child{text-align:left;padding-left:0}
+th:last-child,td:last-child{padding-right:0}
+tbody tr:hover{background:#182331}
+td b{font-weight:600}
+.gpubar{display:flex;align-items:center;justify-content:end;gap:8px}
+.gpubar .meter{width:clamp(34px,4vw,78px)}
+.tablecard .title{margin-bottom:5px}
+.note,.message{color:#99a9bc;font-size:12px;line-height:1.75}
+.message{padding:11px 15px;margin:0 0 14px;border:1px solid #695238;background:#251f19;color:var(--gold);border-radius:9px}
+.details{grid-template-columns:repeat(4,1fr)}
+.details strong{display:block;font-size:23px;margin-top:6px}
+input:not([type=range]),select{background:#0c121c;border:1px solid #334156;border-radius:7px;padding:8px 11px;font-size:13px;max-width:100%}
+input[type=range]{width:100%;accent-color:var(--mint);cursor:pointer;margin:11px 0 16px}
+section{margin-bottom:15px}
+.controls{grid-template-columns:1.25fr 1fr;align-items:start}
+.controls h2{margin-bottom:20px}
+.controls label{font-size:13px;display:block;color:#c9d5e5}
+.controls output{color:var(--mint);font-weight:600}
+.controls .line{padding:12px 0;border-top:1px solid var(--edge)}
+.controls .line span{color:#98aabc;font-size:13px}
+.controls .tabs{margin-bottom:20px}
+.controls .tabs button{flex:1;font-size:13px;padding:8px}
+.controls .tabs button.on{background:#193a38;color:var(--mint)}
+.controls .primary{padding:10px 18px}
+dialog{color:var(--ink);background:#121b28;border:1px solid #354559;border-radius:16px;max-width:min(450px,92vw);padding:24px}
+dialog::backdrop{background:#030609bc;backdrop-filter:blur(4px)}
+dialog p{margin:18px 0;line-height:1.8;color:#bbcadc;white-space:pre-line}
+#login{max-width:400px;margin:14vh auto;padding:32px}
+#login input,#login button{width:100%;margin-top:14px}
+#login .logo{padding-bottom:16px}
+[hidden]{display:none!important}
+@media(min-width:1580px){.plot{height:248px}.pad{padding:21px 24px}.stat{padding:20px 22px 0}}
+@media(max-width:1260px){.side{width:170px;padding:22px 10px}.logo{font-size:18px;gap:6px}.logo svg{width:29px}main{margin-left:170px;padding:20px 18px}.stat{padding:14px 13px 0}.pad{padding:15px}.stats,.cols,.halves{gap:12px}.wide{flex-wrap:wrap}.stat strong{font-size:25px}#stamp{display:none}.halves{grid-template-columns:1fr}.stat small{font-size:11px}}
+@media(max-width:980px){.side{position:static;width:100%;padding:15px 15px 10px;flex-direction:row;gap:12px;align-items:center;overflow:auto}.side .logo{margin:0 12px 0 0;padding:0}.side hr,.side .eyebrow,#host{display:none}nav{display:flex}nav button{padding:8px;font-size:13px;gap:6px}main{margin:0}.cols,.halves{grid-template-columns:1fr}.stats,.details{grid-template-columns:1fr 1fr}.stat strong{font-size:28px}.stat .spark{height:28px}.stat{min-height:132px}.cache{gap:22px}}
+@media(max-width:580px){main{padding:14px 11px}.side{display:block}.side .logo{padding:0 4px 12px}.side nav{display:inline-flex}.side nav button{font-size:12px;gap:4px;padding:6px}.side nav svg,.count{display:none}.side{white-space:nowrap}.stats,.cols,.halves,.details{gap:9px;margin-bottom:10px}.stat strong{font-size:22px;letter-spacing:-.5px}.stat .num small{font-size:11px;margin-left:4px}.stat{min-height:125px;padding:12px 10px 0}.stat .label{font-size:12px}.stat .spark{height:25px}.actions button{font-size:12px;padding:7px 11px}.pad{padding:13px}.legend{gap:9px;font-size:11px}.legend b{font-size:11px}.plot{height:180px}.tabs button{padding:4px 7px}.title h2{font-size:14px}.wide{row-gap:10px}.side .logo{font-size:19px}header{margin-bottom:13px}header .sub{font-size:11px}.stat .num{white-space:nowrap}.sub .badge{font-size:10px}}
+</style></head>
+<body>
+<div id="login" hidden class="card"><div class="logo"></div><h1>推理控制台</h1><p class="sub">使用独立管理密钥登录</p><form id="signin"><input id="password" type="password" placeholder="管理密钥" required autocomplete="off"><button class="primary">登录</button></form><p id="authErr" class="note"></p></div>
+<div id="app" hidden>
+<aside class="side"><div class="logo"></div><div class="eyebrow">运行监控</div><nav id="nav"></nav>
+<hr><div class="eyebrow">配置管理</div><nav id="manage"></nav><div id="host"></div></aside>
+<main>
+<header class="wide"><div><div class="flex"><h1 id="title"></h1><span id="status"></span></div><div class="sub" id="meta"></div></div>
+<div class="actions"><small id="stamp"></small><button id="pause"></button><button id="refresh" aria-label="立即刷新"></button><button class="primary" id="action"></button></div></header>
+<div id="alert" class="message" hidden></div>
+<div id="content"></div>
+</main></div>
+<dialog id="confirm"><h2>确认应用参数</h2><p id="summary"></p><div class="actions"><button id="cancel">取消</button><button id="apply" class="primary">确认应用</button></div></dialog>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), q=s=>document.querySelectorAll(s);
+const demo=location.protocol==="file:" || location.pathname.endsWith("/index.html");
+const model="DeepSeek-V4.1-Flash-1214";
+const paths={
+overview:"M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+trend:"M3 3v18h18M6 15l4-5 4 3 6-8",
+users:"M15 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0M17 4a4 4 0 0 1 0 7.5M21 21v-2a4 4 0 0 0-3-3.8",
+gpu:"M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
+settings:"M3 6h5m4 0h9M3 12h11m4 0h3M3 18h3m4 0h11M8 4v4h4V4zM14 10v4h4v-4zM6 16v4h4v-4z",
+refresh:"M20 11A8 8 0 1 0 18 18M20 4v7h-7",pause:"M8 5v14M16 5v14",play:"M6 4v16l14-8z",
+output:"M3 12h4l3-8 4 16 3-8h4",server:"M3 4h18v6H3zM3 14h18v6H3zM7 7h.5M7 17h.5",
+token:"M20 6v12l-8 4-8-4V6l8-4zM4 6l8 5 8-5M12 11v11",arrow:"M5 12h14m-5-5 5 5-5 5",
+download:"M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",exit:"M15 5V3H4v18h11v-2M10 12h11m-4-4 4 4-4 4"
+};
+function icon(name,size=17){return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none" aria-hidden="true"><path d="'+paths[name]+'"/></svg>'}
+q(".logo").forEach(n=>n.innerHTML='<svg width="34" height="34" viewBox="0 0 36 36"><path fill="#51ebc1" d="M5 4h9L5 20H0zM21 4h10L15 32H5z"/><path fill="#208f82" d="M31 15h5l-8 17H18z"/></svg>HyperFlare');
+const tabs={overview:"推理总览",trend:"吞吐趋势",users:"连接明细",gpu:"GPU 监控",settings:"模型参数"};
+const mint="#46e1ba",blue="#60a7ff",violet="#b099ff",gold="#ffbd68";
+const fmt=(v,d=0)=>v==null?"—":Number(v).toLocaleString("en-US",{maximumFractionDigits:d,minimumFractionDigits:d});
+const short=v=>v==null?"—":v>=1e6?fmt(v/1e6,2)+"M":v>=1e3?fmt(v/1e3,1)+"K":fmt(v);
+const clock=t=>new Date(t*1000).toLocaleTimeString("zh-CN",{hour12:false});
+const badge=(label,color=mint)=>'<span class="badge" style="--color:'+color+'">'+label+'</span>';
+const esc=v=>String(v).replace(/[&<>"']/g,a=>"&#"+a.charCodeAt(0)+";");
+const dot=c=>'<i class="dot" style="--color:'+c+'"></i>';
+const meter=(v,c=mint)=>'<div class="meter"><i style="background:'+c+';width:'+Math.max(0,Math.min(100,v||0))+'%"></i></div>';
+const clone=v=>JSON.parse(JSON.stringify(v));
+let page="overview",span=300,state,paused=false,key="",loading=false,filter="",draft,mode,base,origin,localJob=null;
+const defaults={tp8:{cache:1024,reserve:4.5,policy:"balanced"},tp4:{cache:384,reserve:2,policy:"balanced"},ram:32,cpu:16,jobs:8};
+let config=clone(defaults),simMode="tp8",tick=0,simTokens=128463092,simStart=Date.now()/1000;
+function simulated(){
+ const now=Math.floor(Date.now()/1000),c=config[simMode],n=simMode=="tp8"?1:2;
+ const curve=(x,offset=0)=>Math.sin(x*.26+offset)*.22+Math.sin(x*.63+offset)*.18+Math.sin(x*1.29+offset)*.08+Math.sin(6*x+offset)*.14;
+ const history=Array.from({length:91},(_,j)=>{let x=j+tick;return [now-span+j*span/90,Math.round(44800+32300*curve(x)+10200*Math.sin(x*.1)),Math.round(2140+1660*curve(x*.86,1.5)),Math.round(21+9*curve(x,1)),94+curve(x)*4]});
+ const last=history.at(-1);simTokens+=tick?5*last[2]:0;tick++;
+ const peers=Array.from({length:9},(_,i)=>{const workers=i<3,active=workers?(i<Math.min(3,config.jobs)?1:0):[2,2,2,1,1,0][i-3];return {ip:workers?"172.30.121."+(12+i):"10.20.8."+(23+i*11),kind:workers?"数字员工":"API",active,tcp:active+[2,1,1,2,1,1,0,1,1][i],requests:594-i*61+tick,errors:i==5?1:0,latency:1.05+i*.38,last:now-i*2}});
+ const sum=f=>peers.reduce((a,p)=>a+p[f],0);
+ const gpus=Array.from({length:8},(_,i)=>({index:i,name:"RTX PRO 6000D",util:Math.round(87+18*curve(i*2+tick)),temp:60+(i*3+tick)%11,used:70328+((i*1520+tick*175)%8200),total:86016,power:316+((i*71+tick*3)%94)}));
+ const kv=n==1?34200000:21280000;
+ return {history,time:now,mode:simMode,config,online:true,job:localJob||{},peers,gpus,tcp:sum("tcp"),workers:Math.min(3,config.jobs),inflight:sum("active"),active:sum("active"),queued:0,prefill:last[1],decode:last[2],tokens:simTokens,hit:last[4],kv,kvFree:kv*.328,retained:kv*.51,reused:286142202,ramUsed:c.cache*n*.624,complete:42818+tick,failed:6,cancelled:11,since:simStart-10943,engines:Array.from({length:n},(_,i)=>({port:n==1?30000:30001+i,ok:true,metrics:{active_requests:Math.ceil(sum("active")/n),total_kv_tokens:kv/n,generated_tokens_total:Math.floor(simTokens/n)}})),host:{total:1536,free:1536-(n==1?236.8:433.6)-c.cache*n-config.ram*.42,swap:0,workers:config.ram*.42}};
+}
+function init(){
+ Object.keys(tabs).forEach(k=>$(k=="settings"?"manage":"nav").insertAdjacentHTML("beforeend",'<button data-nav="'+k+'">'+icon(k,18)+tabs[k]+(k==="users"?'<span id="count" class="count"></span>':'')+'</button>'));
+ if(!demo)$("manage").insertAdjacentHTML("beforeend",'<button id="logout">'+icon("exit",18)+'退出登录</button>');
+ $("refresh").innerHTML=icon("refresh");$("refresh").onclick=()=>load(true);
+ $("pause").onclick=()=>{paused=!paused;paintHeader();if(!paused)load()};
+ $("action").onclick=()=>go(page=="settings"?"overview":"settings");
+ $("signin").onsubmit=e=>{e.preventDefault();key=$("password").value.trim();$("password").value="";load(true)};
+ $("cancel").onclick=()=>$("confirm").close();$("apply").onclick=submit;
+ document.addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;const d=b.dataset;
+ if(d.nav)go(d.nav);if(d.span){span=Number(d.span);load(true)}
+ if(d.mode){mode=d.mode;renderControls()}
+ if(b.id=="logout")location.reload();
+ });
+ if(demo)load();else $("login").hidden=false;
+ setInterval(()=>load(),5000);
+ window.addEventListener("resize",()=>{if(page=="overview"||page=="trend")paintCharts()});
+}
+function go(k){
+ page=k;filter="";window.scrollTo(0,0);
+ if(k=="settings"){base=clone(state.config);draft=clone(base);mode=origin=state.mode||"tp8"}
+ render(true);
+}
+function alertText(msg){$("alert").hidden=!msg;$("alert").textContent=msg||""}
+async function request(path,options={}){
+ const r=await fetch(path,{...options,headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},cache:"no-store"});
+ if(r.status===401){key="";$("login").hidden=false;$("app").hidden=true;throw Error("管理密钥无效")}
+ const obj=await r.json();if(!r.ok)throw Error(obj.error||"请求失败");return obj;
+}
+async function load(force=false){
+ if(loading||(!force&&paused)||(!demo&&!key))return;
+ loading=true;
+ try{
+  state=demo?simulated():await request("/api/state?span="+span);
+  if(!state.host)throw Error("正在等待第一批采样…");
+  $("login").hidden=true;$("app").hidden=false;
+  render(false);
+ }catch(e){$("authErr").textContent=e.message;alertText("数据未更新 · "+e.message);if(state){state.stale=true;paintHeader()}}
+ finally{loading=false}
+}
+function paintHeader(){
+ const d=state;if(!d)return;
+ q("nav button").forEach(b=>b.classList.toggle("on",b.dataset.nav===page));
+ $("title").textContent=tabs[page];$("count").textContent=fmt(d.tcp);
+ $("status").innerHTML=(demo?badge("模拟数据",gold):"")+' '+(d.stale||!d.online?badge("数据异常","#ff818e"):badge(dot(mint)+"运行中"));
+ $("meta").innerHTML=model+'　'+badge(d.mode==="tp8"?"TP8 · 单实例":d.mode==="tp4"?"双 TP4":"未连接",blue)+'　'+(d.gpus.length?d.gpus.length+" × RTX PRO 6000D":"GPU 未采集");
+ $("stamp").textContent=(paused?"已暂停":"更新于")+" "+clock(d.time);
+ $("pause").innerHTML=icon(paused?"play":"pause",15)+(paused?"继续":"暂停");
+ $("action").innerHTML=page=="settings"?icon("overview")+"返回总览":icon("settings")+"调整参数";
+ const h=d.host,w=d.gpus.map(g=>g.power),watts=w.length&&w.every(v=>v!=null)?w.reduce((a,b)=>a+b,0):null;
+ $("host").innerHTML='<div class="row">'+icon("server",16)+'<b>主机资源</b></div>'+
+ [["主机内存",fmt(h.total-h.free)+" / "+fmt(h.total)+" G",100*(1-h.free/h.total),blue],["数字员工",fmt(h.workers,1)+" / "+d.config.ram+" G",100*h.workers/d.config.ram,violet]].map(([k,v,r,c])=>'<div class="pair">'+k+'<b>'+v+'</b></div>'+meter(r,c)).join("")+
+ '<div class="pair">GPU 功耗<b>'+fmt(watts)+' W</b></div><hr><div class="foot">EPYC 9755 × 2<br>Ubuntu 24.04 LTS</div>';
+}
+function render(first){
+ paintHeader();
+ const d=state,j=d.job;
+ alertText(d.pending||j.status=="running"?(j.status=="running"?j.message:"已提交，等待应用…"):j.status==="failed"||j.time>d.time-45?j.message:d.stale?"采样数据已过期":!d.online?"等待网关或引擎指标，缺失数据用 — 显示。":"");
+ if(page=="settings"){if(first||!$("cfg"))renderControls();else budget();return}
+ if(page=="users"&&!first&&$("peers")){showPeers();return}
+ let html="";
+ if(page=="overview"||page=="trend"){
+ html='<div class="stats">'+[
+  ["users","当前连接",fmt(d.tcp),"TCP","在途 "+fmt(d.inflight)+"　·　员工 "+fmt(d.workers),blue,3],
+  ["trend","Prefill 速度",fmt(d.prefill),"tok/s","不含已复用的前缀",mint,1],
+  ["output","Decode 速度",fmt(d.decode),"tok/s","活跃 "+fmt(d.active)+"　·　排队 "+fmt(d.queued),violet,2],
+  ["token","累计生成 Token",short(d.tokens),"",fmt(d.tokens)+" tokens",gold,0]
+ ].map(([i,k,v,u,sub,c,f])=>'<article class="card stat" style="--color:'+c+'"><div class="label">'+icon(i)+k+'</div><div class="num"><strong>'+v+'</strong><small>'+u+'</small></div><small>'+sub+'</small><canvas class="spark" data-f="'+f+'" data-color="'+c+'"></canvas></article>').join("")+'</div>';
+ html+='<div class="cols">'+plot()+cache()+'</div>';
+ }
+ if(page=="overview")html+='<div class="halves">'+gpuTable(true)+peerTable(true)+'</div>';
+ if(page=="gpu")html=gpuTable(false)+engineTable();
+ if(page=="users")html=peerTable(false);
+ if(page=="trend")html+=engineTable()+'<section class="card pad"><div class="wide"><h2>采样记录</h2><button id="csv">'+icon("download")+'导出 CSV</button></div><div class="tablewrap"><table><thead><tr><th>时间</th><th>预填 tok/s</th><th>生成 tok/s</th><th>连接均值</th><th>命中率</th></tr></thead><tbody>'+[...d.history].reverse().map(r=>'<tr><td>'+new Date(r[0]*1000).toLocaleString("zh-CN")+'</td><td>'+fmt(r[1])+'</td><td>'+fmt(r[2])+'</td><td>'+fmt(r[3],1)+'</td><td>'+fmt(r[4],1)+'%</td></tr>').join("")+'</tbody></table></div></section>';
+ $("content").innerHTML=html;
+ if($("csv"))$("csv").onclick=()=>{const a=document.createElement("a");a.download=(demo?"demo-":"")+"hf-metrics.csv";a.href=URL.createObjectURL(new Blob([["unix,prefill_tps,decode_tps,tcp,hit_pct",...state.history.map(r=>r.join(","))].join("\n")],{type:"text/csv"}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+ if($("search"))$("search").oninput=e=>{filter=e.target.value;showPeers()};
+ if($("peers"))showPeers();paintCharts()
+}
+function plot(){
+ return '<div class="card pad"><div class="wide title"><h2>实时吞吐</h2><div class="tabs">'+[[300,"5 分钟"],[3600,"1 小时"],[86400,"24 小时"]].map(([s,k])=>'<button data-span="'+s+'" class="'+(span==s?"on":"")+'">'+k+'</button>').join("")+'</div></div><div class="flex legend"><span style="--color:'+mint+'">'+dot(mint)+'Prefill <b>'+fmt(state.prefill)+'</b></span><span style="--color:'+violet+'">'+dot(violet)+'Decode <b>'+fmt(state.decode)+'</b></span><small>tok/s</small></div><div class="plot"><canvas id="chart" aria-label="左轴 Prefill，右轴 Decode"></canvas><div id="tip" hidden></div></div></div>'
+}
+function cache(){
+ const d=state,cap=d.mode?d.config[d.mode].cache*(d.mode==="tp4"?2:1):null;
+ const used=d.kv!=null&&d.kvFree!=null?d.kv-d.kvFree:null;
+ function bar(name,v,max,c,unit){
+  const pct=v!=null&&max?100*v/max:null;
+  return '<div><div class="pair"><span>'+name+'</span><b style="color:'+c+'">'+fmt(pct,1)+'%</b></div><div class="big">'+(unit=="GiB"?fmt(v,1):short(v))+' <small>/ '+(unit=="GiB"?fmt(max):short(max))+' '+unit+'</small></div>'+meter(pct,c)+'</div>'
+ }
+ return '<div class="card pad cache"><div class="wide title"><h2>KV 缓存</h2><button class="ghost" data-nav="settings">调节 '+icon("arrow",14)+'</button></div>'+bar("GPU KV 已占用",used,d.kv,mint,"tokens")+bar("主机前缀缓存",d.ramUsed,cap,blue,"GiB")+'<div class="mini"><div><small>前缀命中率</small><b>'+fmt(d.hit,1)+'%</b></div><div><small>累计复用 Token</small><b>'+short(d.reused)+'</b></div></div></div>'
+}
+function engineTable(){
+ const d=state;
+ return '<div class="details">'+[["已完成请求",d.complete],["失败请求",d.failed],["取消请求",d.cancelled],["可用 KV Token",d.kvFree]].map(([k,v])=>'<div class="card pad"><small>'+k+'</small><strong>'+fmt(v)+'</strong></div>').join("")+'</div><section class="card pad"><h2>引擎实例</h2><div class="tablewrap"><table><thead><tr><th>端口</th><th>状态</th><th>活跃请求</th><th>KV 总 Token</th><th>本次启动生成 Token</th></tr></thead><tbody>'+d.engines.map(e=>'<tr><td>'+e.port+'</td><td>'+badge(e.ok?"在线":"离线",e.ok?mint:gold)+'</td><td>'+fmt(e.metrics.active_requests)+'</td><td>'+fmt(e.metrics.total_kv_tokens)+'</td><td>'+fmt(e.metrics.generated_tokens_total)+'</td></tr>').join("")+'</tbody></table></div><div class="note">引擎计数会随进程重启清零。上方累计生成量由采集器跨重启累加，采集中断期间可能漏记。</div></section>'
+}
+function gpuTable(compact){
+ return '<section class="card pad tablecard"><div class="wide title"><h2>GPU 监控　'+badge(state.gpus.length+" / 8",blue)+'</h2>'+(compact?'<button class="ghost" data-nav="gpu">查看详情 '+icon("arrow",14)+'</button>':'<small>显存单位 GiB</small>')+'</div><div class="tablewrap"><table><thead><tr><th>设备</th><th>利用率</th><th>显存 (GiB)</th><th>温度</th><th>功耗</th></tr></thead><tbody>'+state.gpus.map(g=>'<tr><td><b>GPU '+g.index+'</b>'+(compact?'':'　'+esc(g.name))+'</td><td><div class="gpubar">'+meter(g.util,mint)+fmt(g.util)+'%</div></td><td>'+fmt(g.used==null?null:g.used/1024,1)+' <small>/ '+fmt(g.total==null?null:g.total/1024)+'</small></td><td style="color:'+(g.temp>80?gold:"inherit")+'">'+fmt(g.temp)+'°C</td><td>'+fmt(g.power)+' W</td></tr>').join("")+'</tbody></table></div>'+(!state.gpus.length?'<div class="note">暂未采集到 GPU</div>':'')+'</section>'
+}
+function peerTable(compact){
+ return '<section class="card pad tablecard"><div class="wide title"><h2>连接来源　'+badge(state.peers.length+" IP",violet)+'</h2>'+(compact?'<button class="ghost" data-nav="users">全部连接 '+icon("arrow",14)+'</button>':'<input type="search" id="search" placeholder="筛选 IP 或类型">')+'</div><div class="tablewrap"><table><thead><tr><th>来源 IP</th><th>类型</th><th>连接</th><th>在途</th><th>请求数</th>'+(compact?'':'<th>异常</th><th>上次耗时</th><th>最近活动</th>')+'</tr></thead><tbody id="peers"></tbody></table></div>'+(compact?'':'<p class="note">网关观察到的对端，按 IP 聚合。代理或 SSH 隧道可能显示为本机。仅保留最近 512 个来源和当前连接，计数从网关启动开始。</p>')+'</section>'
+}
+function showPeers(){
+ const compact=page=="overview",rows=state.peers.filter(p=>(p.ip+p.kind).includes(filter)).sort((a,b)=>b.tcp-a.tcp||b.last-a.last);
+ $("peers").innerHTML=rows.slice(0,compact?8:rows.length).map(r=>'<tr><td>'+dot(r.tcp?mint:"#58677a")+esc(r.ip)+'</td><td>'+badge(esc(r.kind),r.kind=="API"?blue:violet)+'</td><td>'+r.tcp+'</td><td>'+r.active+'</td><td>'+fmt(r.requests)+'</td>'+(compact?'':'<td>'+r.errors+'</td><td>'+fmt(r.latency,2)+' s</td><td>'+clock(r.last)+'</td>')+'</tr>').join("")||'<tr><td>暂无匹配连接</td></tr>'
+}
+function canvas(el){
+ const ratio=window.devicePixelRatio||1,w=el.clientWidth,h=el.clientHeight;
+ el.width=w*ratio;el.height=h*ratio;const ctx=el.getContext("2d");ctx.scale(ratio,ratio);return [ctx,w,h]
+}
+function series(ctx,values,color,x,y,bottom,width){
+ const fill=ctx.createLinearGradient(0,0,0,bottom);
+ fill.addColorStop(0,color+"48");fill.addColorStop(1,color+"02");
+ ctx.strokeStyle=color;ctx.lineJoin="round";ctx.lineWidth=width;ctx.fillStyle=fill;
+ let i=0;
+ while(i<values.length){
+  if(values[i]==null){i++;continue}
+  const a=i;ctx.beginPath();ctx.moveTo(x(i),y(values[i]));
+  while(++i<values.length&&values[i]!=null)ctx.lineTo(x(i),y(values[i]));
+  ctx.stroke();ctx.lineTo(x(i-1),bottom);ctx.lineTo(x(a),bottom);ctx.closePath();ctx.fill();
+  if(width>1.6&&i===values.length){ctx.beginPath();ctx.arc(x(i-1),y(values[i-1]),3.5,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();ctx.fillStyle=fill}
+ }
+}
+function paintCharts(){
+ if(!$("chart")||!state)return;
+ const rows=state.history;
+ q(".spark").forEach(el=>{
+  const [ctx,w,h]=canvas(el),f=Number(el.dataset.f);
+  let data=rows.map(r=>r[f]);if(!f){let sum=0;data=rows.map(r=>r[2]==null?null:sum+=r[2])}
+  const min=Math.min(...data.filter(v=>v!=null)),max=Math.max(...data.filter(v=>v!=null));
+  if(data.length>1)series(ctx,data,el.dataset.color,i=>i*w/(data.length-1),v=>h-4-(v-min)*(h-9)/(max-min||1),h,1.5)
+ });
+ const el=$("chart"),[ctx,w,h]=canvas(el),a=36,b=w-37,base=h-24,top=11;
+ const x=i=>a+i*(b-a)/Math.max(1,rows.length-1), data=[1,2].map(j=>rows.map(r=>r[j])),colors=[mint,violet];
+ ctx.font='11px Arial';ctx.textBaseline="middle";
+ for(let k=0;k<=4;k++){const yy=top+(base-top)*k/4;ctx.strokeStyle="#263140";ctx.setLineDash([3,4]);ctx.beginPath();ctx.moveTo(a,yy);ctx.lineTo(b,yy);ctx.stroke()}
+ ctx.setLineDash([]);
+ data.forEach((v,j)=>{
+  const hi=Math.max(1,...v),unit=hi>20000?10000:hi>2000?1000:hi>200?100:1,max=Math.ceil(hi/(unit*4))*unit*4;
+  ctx.textAlign=j?"left":"right";ctx.fillStyle=j?"#aea2da":"#88bbb5";
+  for(let k=0;k<=4;k++){
+   const tick=max*(4-k)/4;ctx.fillText(tick>=1000?tick/1000+"k":tick,j?b+8:a-8,top+(base-top)*k/4)}
+  series(ctx,v,colors[j],x,t=>base-t/max*(base-top),base,2);
+ });
+ ctx.fillStyle="#8999ae";ctx.textAlign="center";
+ if(rows.length>1){const marks=w<450?3:5;
+ for(let i=0;i<=marks;i++){const j=Math.round(i*(rows.length-1)/marks);ctx.fillText(clock(rows[j][0]).slice(0,span==300?8:5),x(j),h-6)}}
+ el.onpointermove=e=>{
+  if(!rows.length)return;
+  const i=Math.max(0,Math.min(rows.length-1,Math.round((e.offsetX-a)/(b-a)*(rows.length-1)))),r=rows[i],tip=$("tip");
+  tip.hidden=false;tip.style.left=Math.min(w-146,Math.max(0,x(i)-65))+"px";tip.style.top="10px";
+  tip.innerHTML=clock(r[0])+"<br>"+dot(mint)+"Prefill　"+fmt(r[1])+"<br>"+dot(violet)+"Decode　"+fmt(r[2]);
+ };
+ el.onpointerleave=()=>{$("tip").hidden=true}
+}
+function renderControls(){
+ const c=draft[mode],four=mode==="tp4";
+ function slider(title,id,value,min,max,step,unit){
+ return '<label><div class="pair">'+title+'<output id="'+id+'Val">'+value+' '+unit+'</output></div><input aria-label="'+title+'" type="range" id="'+id+'" min="'+min+'" max="'+max+'" step="'+step+'" value="'+value+'" data-unit="'+unit+'"></label>'}
+ $("content").innerHTML='<div class="halves controls" id="cfg"><div><section class="card pad"><div class="wide"><h2>推理参数</h2>'+badge("仅限 1214",mint)+'</div><div class="tabs"><button data-mode="tp8" class="'+(!four?"on":"")+'">TP8 单实例</button><button data-mode="tp4" class="'+(four?"on":"")+'">双 TP4</button></div>'+
+ slider("主机前缀 KV 缓存"+(four?"（每组）":""),"cache",c.cache,64,four?384:1024,32,"GiB")+
+ slider("每卡显存预留","reserve",c.reserve,1,8,.5,"GiB")+
+ '<label><div class="wide">调度策略<select id="policy"><option value="balanced">均衡 · balanced</option><option value="throughput">吞吐优先 · throughput</option></select></div></label><p class="note" style="margin-top:15px">主机缓存与 GPU KV 独立计量。减小显存预留可能导致显存不足。GPU 可用 KV 数量以重启后引擎实测为准。</p></section>'+
+ '<section class="card pad"><h2>Docker 数字员工</h2>'+
+ slider("员工总内存上限","ram",draft.ram,8,128,4,"GiB")+slider("CPU 总配额","cpu",draft.cpu,1,32,1,"逻辑核")+slider("员工共享并发上限","jobs",draft.jobs,1,24,1,"路")+
+ '<p class="note">仅约束接入 hfworkers.slice 的容器。员工请求同时占用网关 32 路总额度。</p></section></div>'+
+ '<div><section class="card pad"><h2>应用前检查</h2><div id="budget"></div><div class="wide" style="margin-top:18px"><button id="reset">还原草稿</button><button id="review" class="primary">'+(demo?"模拟应用":"检查并应用")+'</button></div></section>'+
+ '<section class="card pad"><h2>模型接入</h2><p>DeepSeek-V4.1-Flash-1214</p><br><small>主机 Base URL</small><p>http://127.0.0.1:8000/v1</p><br><small>员工 Base URL（专用网桥）</small><p>http://hf-api:18000/v1</p><br><p class="note">管理、推理和员工密钥分开存放。此页面不展示密钥。</p></section></div></div>';
+ $("policy").value=c.policy;$("policy").onchange=()=>{c.policy=$("policy").value;budget()};
+ q("input[type=range]").forEach(el=>el.oninput=()=>{const obj=["ram","cpu","jobs"].includes(el.id)?draft:c;obj[el.id]=Number(el.value);$(el.id+"Val").textContent=el.value+" "+el.dataset.unit;budget()});
+ $("reset").onclick=()=>go("settings");
+ $("review").onclick=()=>{const calc=budget();if($("review").disabled)return;
+ $("summary").textContent=(demo?"仅更新当前模拟页面，不会访问服务器。":"即将修改真机配置。")+"\n\n"+calc.text+"\n\n"+calc.changes.join("\n")+"\n\n预计剩余 "+fmt(calc.free,1)+" GiB。"+(calc.restart?"暂停接入，等待在途推理完成。重启引擎会清空运行缓存。":"");
+ $("confirm").showModal()};budget()
+}
+function payload(){
+ const config=clone(draft);config[mode=="tp8"?"tp4":"tp8"]=clone(base[mode=="tp8"?"tp4":"tp8"]);
+ return {config,mode,from:origin,before:base}
+}
+function budget(){
+ const d=state,c=draft[mode],n=mode=="tp8"?1:2,min=n==1?192:256;
+ const used=n==1?236.8+c.cache:433.6+2*c.cache,free=d.host.total-used-draft.ram;
+ const restart=mode!==origin||JSON.stringify(c)!==JSON.stringify(base[mode]);
+ const text=restart?"需要重启推理引擎与网关":draft.jobs!==base.jobs?"需要重启 API 网关":"仅更新 Docker 资源组";
+ const changes=[];
+ if(mode!==origin)changes.push("模式　"+origin+" → "+mode);
+ for(const [p,k] of Object.entries({cache:"前缀缓存 GiB / 组",reserve:"每卡预留 GiB",policy:"调度",ram:"员工内存 GiB",cpu:"CPU 配额",jobs:"员工并发"})){
+ const before=base[mode][p]??base[p],after=c[p]??draft[p];if(before!==after)changes.push(k+"　"+before+" → "+after)}
+ const err=free<min?"超出预算，请减少缓存或员工内存":draft.ram<base.ram&&(d.host.workers==null||d.host.workers+2>draft.ram)?"当前用量不允许降额，需留 2 GiB":origin!==d.mode||JSON.stringify(base)!==JSON.stringify(d.config)?"配置已变化，请还原草稿":"";
+ const line=(k,v)=>'<div class="pair line"><span>'+k+'</span><b>'+v+'</b></div>';
+ $("budget").innerHTML=line("物理内存",fmt(d.host.total,1)+" GiB")+line("缓存合计",fmt(c.cache*n)+" GiB")+line("推理预算（含缓存）",fmt(used,1)+" GiB")+line("员工上限",draft.ram+" GiB")+line("最低保留",min+" GiB")+line("预计剩余",'<span style="color:'+(err?gold:mint)+';font-size:20px">'+fmt(free,1)+" GiB</span>")+meter((used+draft.ram)/d.host.total*100,err?gold:mint)+
+ '<p class="note" style="margin-top:15px">'+(err||(!changes.length?"当前配置未修改":text))+'</p><p class="note">'+(demo?"模拟环境，刷新页面即复原。":"真机另行检查 NUMA 余量。应用前请暂停提交任务。")+'</p>';
+ $("review").disabled=!!err||!changes.length||!!d.pending||d.job.status==="running"||d.stale||!d.online;
+ return {text,restart,free,changes}
+}
+async function submit(){
+ $("confirm").close();$("review").disabled=true;
+ const p=payload();
+ try{
+  if(demo){config=p.config;simMode=mode;localJob={time:Date.now()/1000,status:"ok",message:"已模拟应用，未修改真机"}}
+  else await request("/api/apply",{method:"POST",body:JSON.stringify(p)});
+  await load(true);go("overview")
+ }catch(e){alertText(e.message);budget()}
+}
+init();
+</script>
+</body></html>
