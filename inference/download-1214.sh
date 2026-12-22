@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+[[ $(id -un) == hf && "$HOME" == /srv/hf/data ]] || { echo "Run as hf on the data disk" >&2; exit 1; }
+umask 027
+mkdir -p "$HOME/tmp"
+export TMPDIR="$HOME/tmp" HF_HOME="$HOME/.cache/huggingface"
+export PATH="$HOME/.local/bin:$PATH"
+if [[ -x "$HOME/build/.venv/bin/python" ]]; then
+    exec "$HOME/build/.venv/bin/python" -B prepare.py download "$@"
+fi
+uv run --no-project --isolated --python /usr/bin/python3.12 --with 'huggingface-hub==1.33.0' python -B prepare.py download "$@"

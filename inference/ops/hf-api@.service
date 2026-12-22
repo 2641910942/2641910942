@@ -1,0 +1,27 @@
+[Unit]
+Description=Local authenticated 1214 API %i
+Wants=hf-engine@%i.service
+After=hf-engine@%i.service
+
+[Service]
+StandardOutput=append:/srv/hf/logs/%N.log
+StandardError=inherit
+User=hf-api
+Group=hf-api
+WorkingDirectory=/srv/hf/app/inference
+ExecStart=/usr/bin/python3 -Bu gateway.py %i
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+TasksMax=256
+MemoryMax=6G
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=/srv/hf/data
+
+[Install]
+WantedBy=multi-user.target

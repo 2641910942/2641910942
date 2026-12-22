@@ -1,0 +1,37 @@
+[project]
+name = "hf-host"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "cryptography>=46,<52",
+    "torch==2.14.1+cu132",
+    "torchvision==0.29.1+cu132",
+    "transformers[torch,vision,chat_template]==5.23.0",
+    "flashinfer-python[b12x]",
+    "nvidia-cutlass-dsl[cu13]==4.8.1",
+    "cuda-python==13.3.1",
+    "cuda-tile[tileiras]==1.6.0",
+    "safetensors==0.8.0",
+    "tokenizers==0.23.2",
+    "huggingface-hub==1.33.0",
+    "accelerate==1.14.0",
+    "Pillow==12.3.0",
+    "flare-heliopause",
+    "protobuf>=7.36.2,<8",
+    "rich>=13",
+    "pytest>=9,<10",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv]
+override-dependencies = ["nvidia-cublas==13.11.0.59; sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+flare-heliopause = { path = "../src/engine/heliopause" }
+flashinfer-python = { path = "../src/flashinfer", editable = true }

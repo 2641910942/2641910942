@@ -1,0 +1,168 @@
+# Ubuntu 24.04 LTS 上架与验收手册
+
+适用裸机。按顺序执行，每一步成功后进入下一步。首先确认是目标主机且没有生产任务。下文使用标准 Ubuntu sudo 管理员账户。所有项目数据归在 `/srv/hf`，系统驱动、系统包、Linux 账号、系统日志与服务管理器入口遵从操作系统路径。
+
+## 1. 验收硬件，决定先测哪套
+
+按采购配置预期双路 AMD EPYC 9755，256 个物理核心、开启 SMT 后 512 线程，24 × 64 GiB DDR5，8 × RTX PRO 6000D 84 GB。核对 6U 准系统的实际机型后缀、主板、GPU 背板与线缆，向供应商索要 PCIe 框图。照片无法证明安装了哪种交换芯片，CPU 型号也无法说明 GPU 间链路。报价中 DDR5-6400 为条子标称速率，检查实际训练速率和两路各 12 通道对称插法。
+
+```bash
+cat /etc/os-release
+uname -r
+lscpu
+sudo dmidecode -t system -t baseboard -t memory
+lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL
+cat /proc/mdstat
+ip -br link
+sudo apt-get update
+sudo apt-get install -y git ca-certificates openssl python3.12 python3.12-dev python3.12-venv \
+  build-essential cmake ninja-build pkg-config nasm protobuf-compiler libssl-dev liburing-dev \
+  numactl pciutils nvme-cli smartmontools jq curl
+numactl --hardware
+lspci -tv
+sudo nvme list
+nvidia-smi -L
+nvidia-smi --query-gpu=index,name,pci.bus_id,memory.total,driver_version,power.limit --format=csv
+nvidia-smi topo -m
+nvidia-smi topo -p2p r
+nvidia-smi topo -p2p w
+```
+
+- 建议先采用 NPS1，两个 CPU 各有一个 NUMA 节点。检查节点 0/1 对应不同插槽，内存对称，GPU PCI BDF 的 sysfs numa_node 可读。若节点为 -1、NPS2/4、虚拟化或卡数不符，先弄清布局，再调整方案。脚本不写 BIOS 或内核。
+- 检查 Above 4G Decoding、Resizable BAR、实际 PCIe 代际与宽度。空闲会降速，用负载中链路状态确认。使用与 OEM 固件和 CUDA 13.2 匹配的 NVIDIA 生产驱动。用 `nvidia-smi -q` 查 ECC、温度、功率上限和降频原因。四个电源铭牌功率不等于冗余状态可用功率，向机房核对 A/B 路、插座、持续功率和散热。
+- 同插槽四卡互通、跨组 SYS 慢或不可达时先验证双 TP4。八卡 P2P 通过时优先验证 TP8；跨组 SYS 并不直接否决 TP8。建议用厂商认可的 nvbandwidth 或 CUDA Samples 测组内外双向 P2P，再用 nccl-tests 在相同卡序测每个四卡组与八卡的 8 KiB、64 KiB、1 MiB、16 MiB AllReduce，记录延迟和带宽。实际引擎使用专用内核，最终按 API 测量决策。
+- 编译后执行 `flare doctor`。未验证的 PCIe/ACS 项由管理员复核。若驱动参数、IOMMU、ACS 或 P2P 失败，不绕过检查，不照抄强制 P2P 或关闭隔离的命令；交由 OEM、运维和安全负责人确认兼容与隔离边界。检查通过后再导出。
+- I350-T2 若为双千兆，单流网络上限约 125 MB/s，首次拉取 510 GB 仅传输理论下限约 68 分钟，实际会更久。模型下载、备份可考虑独立高速数据口。不要公开 BMC、SSH 或后端推理端口。
+
+## 2. 磁盘和唯一数据根
+
+系统盘建议 2 × PM893 480 GB 做镜像；4 × PM9A3 7.68 TB 如无既有数据，优先由供应商建 RAID10，约 15.36 TB 十进制可用，单独挂载 `/srv/hf`。已有阵列先核实冗余、健康和备份。本文不执行清盘、分区、RAID 初始化或格式化。使用 UUID 持久挂载，重启验证。项目盘须支持执行、硬链接和软链接，预留至少 4 TiB 可用空间给权重、缓存、两份打包核心、编译和临时文件。
+
+```text
+/srv/hf/                         root 管理，挂载点
+├── app/inference/               此仓库的部署代码和上游引用
+├── data/                        hf 服务用户 HOME
+│   ├── models/                  权重链接和校验清单
+│   ├── .cache/                   Hugging Face、Flare、uv 的实际缓存
+│   ├── .config/flare/            导出和加载所需身份信息，保密备份
+│   ├── src/                      固定版引擎、两套配方、FlashInfer
+│   ├── build/                    venv、依赖清单、锁文件
+│   ├── cores/                    TP4、TP8 的独立 safetensors 和 JSON
+│   └── tmp/                      编译和导出临时文件
+├── secrets/                     root 管理的 API 密钥和可选 TLS 材料
+├── logs/                        服务、构建和导出日志
+└── results/                     脱敏语料、拓扑与验收结果
+```
+
+```bash
+mountpoint /srv/hf && findmnt /srv/hf
+df -h /srv/hf
+# 确认上行是目标数据盘，以下命令只在首次安装时执行
+sudo useradd --system --user-group --no-create-home --home-dir /srv/hf/data --shell /usr/sbin/nologin hf
+sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin hf-api
+sudo usermod -aG video,render hf
+sudo install -d -o hf -g hf -m 0700 /srv/hf/data /srv/hf/data/tmp
+sudo install -d -o root -g hf-api -m 0750 /srv/hf/results
+sudo install -d -o root -g root -m 0750 /srv/hf/logs
+sudo git clone --branch main https://github.com/2641910942/2641910942.git /srv/hf/app
+cd /srv/hf/app/inference
+sudo git submodule update --init upstream
+sudo git rev-parse HEAD
+sudo git submodule status
+sudo -u hf -H ./start-tp4.sh --check
+sudo -u hf -H ./start-tp8.sh --check
+```
+
+如果账号已存在，先核对用户组、HOME 和目录权限，不要复用其他应用的账号。若无 render 组，先核对驱动设备的实际所属组。确保根目录和代码目录 root 持有、两位服务用户可穿越并读取代码、不能改写代码。私有仓库使用已授权的 Git 凭据。不要在命令行嵌入 token。上面的检查要求 GPU 空闲且主机内存足够，只检查配置和空闲状态。
+
+## 3. 构建并取得 1214
+
+系统前提为 CUDA Toolkit 13.2.2、受支持的驱动、Rust 1.94.1 工具链、uv 0.13.9、Python 3.12。通过 [NVIDIA 安装指南](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/) 的 Ubuntu 24.04 签名仓库选择分支，先检查 `apt-cache policy cuda-toolkit-13-2`、驱动兼容和 Secure Boot。保留工作正常的驱动。按 [Rust](https://rust-lang.org/tools/install/) 和 [uv](https://docs.astral.sh/uv/getting-started/installation/) 官方分发校验安装器，将用户工具装到 hf 的 HOME，或安装已验证的系统二进制。不要把网络脚本直接送入管理员 shell。
+
+```bash
+cd /srv/hf/app/inference
+sudo -u hf -H bash -c 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"; uv --version; rustc --version; nvcc --version; nvidia-smi -L'
+sudo ./ops/install.sh
+sudo systemd-run --wait --collect --pipe --uid=hf --setenv=HOME=/srv/hf/data \
+  --working-directory="$PWD" "$PWD/ops/build.sh"
+sudo -u hf -H /srv/hf/data/src/engine/flare-cli/target/release/flare doctor
+sudo -u hf -H ./download-1214.sh
+```
+
+服务安装只生成受限密钥、链接两个 unit、重新加载 systemd，不自动启动。编译依赖 GitHub、crates.io、PyPI、PyTorch cu132、Rust 工具源和官方 Hugging Face/Xet 数据源。确认网络访问和软件授权。需要长时间运行时使用管理机 tmux 并在 `/srv/hf/logs` 保存输出。构建脚本使用 16 个编译作业，运行两套配方解析、上游与本站离线测试。源目录若有意外改动会拒绝覆盖。模型下载过程和离线核验详见 [权重说明](weights/README.md)。
+
+## 4. 空机导出，先 TP8 后 TP4
+
+先准备两份核心再开服务。使用相同 hf 用户和 HOME，保留其本机签名信息。以下命令需要整机空闲、无其他推理任务。导出会复查全部权重并测试组内每个方向的 CUDA peer access。若跨组失败但每组四卡通过，单独执行 TP4。每个命令独立检查退出码。
+
+```bash
+cd /srv/hf/app/inference
+sudo systemd-run --wait --collect --pipe --uid=hf --setenv=HOME=/srv/hf/data \
+  --working-directory="$PWD" -p LimitNOFILE=65536 -p LimitMEMLOCK=infinity "$PWD/export.sh" tp8
+sudo systemd-run --wait --collect --pipe --uid=hf --setenv=HOME=/srv/hf/data \
+  --working-directory="$PWD" -p LimitNOFILE=65536 -p LimitMEMLOCK=infinity "$PWD/export.sh" tp4
+sudo -u hf -H python3 -B prepare.py verify tp8
+sudo -u hf -H python3 -B prepare.py verify tp4
+```
+
+TP4 在第一组四卡上调优，两组同型号对称四卡复用一份 TP4 核心，必须分别验证性能。拓扑不对称或某组明显退化时暂停验收。TP8 使用全部八卡调优。任一模式需要调整卡序、分块或并发上限时，先归档旧核心和 JSON，再重新导出。不可互换文件或只改后缀。不要在失败时跳过签名和校验。正式上线前记录驱动、CUDA、固件、仓库提交、核心散列及拓扑。保留已知可用版本，升级前做离机备份。
+
+## 5. 服务和客户端
+
+```bash
+sudo ./start-tp8.sh --start
+sudo -u hf-api python3 -B probe.py tp8
+sudo ./start-tp8.sh --status
+sudo ls -lh /srv/hf/logs
+```
+
+先在隔离环境验收，入口只监听 127.0.0.1:8000。网关检查主密钥、限制 32 个在途请求和 16 MiB 请求体，支持带 Content-Length 的 JSON 输入、普通响应和流式 SSE。仅开放 `GET /v1/models`、`POST /v1/chat/completions`。实例端口没有二次鉴权，主机应为可信单用途机器，禁止其他租户共享。不要直接转发 30000–30002。
+
+开发机用 SSH 私有隧道，或按 [示例](ops/nginx.conf.example) 在 VPN 内启用 TLS，并先替换示例地址、证书、访问网段，执行 `nginx -t`。只开放受信任来源，严格保护管理入口。不要把这个共享密钥网关直接投入多租户公网；需要另外部署分客户鉴权、计费配额、审计、模型访问和内容治理。
+
+```bash
+ssh -N -L 127.0.0.1:8000:127.0.0.1:8000 user@server
+```
+
+客户端在另一终端安全注入环境变量 `HF_API_KEY`，不要打印密钥。使用 OpenAI Python SDK 时可运行以下请求。
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key=os.environ["HF_API_KEY"])
+for part in client.chat.completions.create(
+    model="DeepSeek-V4.1-Flash-1214",
+    messages=[{"role": "user", "content": "用一句话说明张量并行。"}],
+    stream=True, max_tokens=512,
+):
+    if part.choices:
+        print(part.choices[0].delta.content or "", end="", flush=True)
+```
+
+## 6. 用同一台机器选模式
+
+先用相同版本的 tokenizer 准备 8K、64K、128K、512K 四档脱敏文本，置于 `/srv/hf/results/`，属组 hf-api，权限 0640。不要使用真实密钥或客户数据。先单路，确认稳定后递增。以下以 64K 为例，运行目录保持在 `/srv/hf/app/inference`。
+
+```bash
+set -e
+mode=tp8
+for c in 1 4 8 16 32; do
+  for r in 1 2 3; do
+    sudo -u hf-api python3 -B probe.py "$mode" --corpus /srv/hf/results/64k.txt \
+      --concurrency "$c" --run-id "64k-$c-$r" | sudo tee -a "/srv/hf/results/$mode.jsonl"
+    test "${PIPESTATUS[0]}" -eq 0
+  done
+done
+```
+
+停止入口流量、等待在途请求结束，执行 `sudo ./start-tp4.sh --switch`，设置 `mode=tp4` 并重复同一循环。按冷暖顺序交替复测，其他长度更换文件与 run-id。实际 prompt tokens、cached tokens 和输出长度以 JSON 为准；first 可能仍命中公共前缀。TTFT 包括首个非空推理片段，重复请求使用相同输入，端到端吞吐按完成 token 总数除以整批墙钟。另做业务回放，至少收集每类 100 个样本再比较尾延迟；一次单请求的 p95 没有统计意义。长文本从 1 路递增，遇到持续换页、超时或显存告警立即停止升压。不要默认测试 1M × 32。
+
+**上线建议门槛**（待业务确认）。两套都先过正确性、流式完整性、工具调用、多轮会话、视觉样例和长文检索，再做 2 小时稳定性与 24 小时试运行。无 OOM、Xid、异常重启、持续 swap 增长或未解释的 5xx。用目标业务流量分布比较 p95 首字、整轮耗时、输出 tok/s、失败率和每百万输出 token 能耗。优先 TP8 的条件是长文 p95 首字改善至少 10%，高并发端到端吞吐下降不超过 5%；否则优先满足 SLO 且吞吐更高者。差异小于测试波动时以运维简易、缓存命中和实测稳定性决策。32 并发稳定后再另行测试 48 并发，不能只改网关参数。
+
+## 7. 运行和恢复
+
+- 观察 `nvidia-smi dmon`、`numastat -m`、`vmstat 5`、`free -h`、`df -h /srv/hf`、`journalctl -k` 和 `/srv/hf/logs`。每个后端检查 `/health` 与 `/metrics`，定时以探针验证 API。限制日志大小，定期轮转，实例异常退出会由 systemd 限次重启。双 TP4 的两个进程统一托管，任一退出会一起重启，不能视为高可用集群。
+- 选定模式并完成重启演练后才考虑开机自启。只启用一个 API 模板，例如 `sudo systemctl enable hf-api@tp8.service`。它会拉起对应引擎。更换默认时先 disable 前一个再 enable 新的。若数据盘晚于 systemd 读取单元挂载，外部符号链接可能无法在引导时解析；先验开机顺序，不能保证时保持手动启动，或由系统管理员将单元副本安装到系统盘。
+- 切换失败先检查 `systemctl status hf-engine@tp8 hf-api@tp8`、磁盘、服务日志和端口。手工恢复时先 `sudo ./start-tp8.sh --stop`，确认资源释放，复查旧核心后 `sudo ./start-tp4.sh --start`，反方向同理。脚本只处理自己名下服务，不会杀无关进程。切换前请自行通过入口排空请求。
+- 密钥轮换时在同目录生成 32 字节随机十六进制新文件，root:hf-api、0640，原子替换并重启当前 API 单元，撤销旧密钥并复测。数据迁移要保护密钥、签名和令牌。保留软硬链接、权限、属主与独立加密备份，不向 Git 提交数据目录。

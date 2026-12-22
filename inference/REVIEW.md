@@ -1,0 +1,51 @@
+# 代码审查和基准可信度
+
+审查对象是 [hyperflare_86kd 固定提交](https://github.com/a775828b-dot/hyperflare_86kd/tree/ad77e8e28bba2f11c418becb9e89009a6d82ab3e)。范围包括部署、配方、内存预算、路由与基准脚本、原始 JSON，及相关引擎和补丁接口。没有审计完整依赖树、CUDA 内核数值或服务器固件。上游没有随该提交提供独立的顶层 LICENSE。采用 Git 引用、独立适配层，不将上游代码重新授权。正式运营前确认上游工程使用权、模型许可、第三方授权及适用的服务条款。
+
+## 重要发现和处置
+
+| 优先级 | 依据 | 风险和处置 |
+|---|---|---|
+| 上线前必须处理 | upstream/hyperflare_86kd/recipe.py 和 recipe_tp8.py 中的 checkpoints[0] | 原始两套包装器均依赖第一个 checkpoint。TP8 改别名和 served_model_name 并不能证明来源改变。实际实例化原版本得到旧权重来源。当前 prepare.py 用新增 1214 的 Recipes 提交，以仓库名和完整 revision 取唯一项，重新绑定两个配方，限制模型列表、请求和探测结果。 |
+| 上线前必须处理 | upstream/deploy/standalone_4x2_router.py 中的 ApiKeyAuthorizer、main、/health | 默认可绑定所有地址，鉴权可选，空密钥或密钥列表为空可能放行。原健康接口返回 200 时后端仍可能离线。gateway.py 强制私有密钥、本机监听、接口白名单，probe.py 逐个直查实例并做鉴权、SSE 和结束标志检查。 |
+| 上线前必须处理 | upstream/deploy/start-hyperflare-tp8.sh 第 27–45 行 | 默认主机 2228 GiB、前缀缓存 1728 GiB、48 并发。按预算需 1964.8 GiB，超出本机 1536 GiB。默认 mem_guard 信任输入容量。本站按节点读取内存，取实际总量和空闲加可回收文件页估算的较小值，用较小节点约束交错分配。 |
+| 高 | upstream/deploy/patches/hyperflare-recipes-sm120-pcie.patch | README 指定的 07fa087d 已包含 d727f9d 的 dense_epilogues 修复，整份补丁实际应用失败。对 0146d370，双 TP4 只引入 mhc_overlap 改动；TP8 独立应用 n64 补丁。两份 Recipes 隔离，独立验证补丁目标树。 |
+| 高 | upstream/deploy/export-*.sh 末尾，engine/ignition/cli/serve.py | 从固定绝对路径猜 cache entry，解析失败可退出 0。本站使用引擎明确的 Exported cache entry 输出，检查数量、目录、产物大小，成功后写版本、参数、时间、长度与 SHA-256。启动检查记录和时间大小，完整哈希在验收和维护窗口复查。 |
+| 高 | upstream/deploy/start-hyperflare-4x2.sh，hyperflare_86kd/ram_offload.py | GPU 命令失败可被当作 0，双模式默认锁不一致，生成参数默认绕过平台性能检查。本站使用同一维护锁、拒绝异常读数和忙卡、按 PCI 地址和节点组卡、保留医生检查。锁不约束其他账户启动的作业，需专用主机。 |
+| 高 | engine/pyproject.toml 的 tool.uv.sources | 直接 editable 解析会跟踪 FlashInfer main，与本地源码冲突，已实测到 uv 报 conflicting URLs。本站独立锁定 prepare 依赖和本地源码，再单独以 --no-sources --no-deps 安装 Ignition。Rust 使用引擎的 Cargo.lock。 |
+| 中 | upstream/deploy/tf500_dual_proxy.py 中的 _over、acquire | max_inflight 负责分流，当所有后端繁忙时不构成硬上限。本站在网关加 32 个全局许可，超额返回 429。会话倾斜时单实例仍可排队。 |
+| 中 | upstream/hyperflare_86kd/recipe_tp8.py 中的 _extend_rank_table，TP8 weights 补丁 | 8 路成本表复用其他 rank 的估计，288→320 改动涉及权重、尺度和 scratch，不能仅凭填零证明所有输出相同。实机记录峰值显存和每卡 KV，使用同一权重对照验证工具、视觉、长文、采样和参考答案。 |
+| 中 | upstream/bench/run_matrix_hf4x2.py 和 run_matrix_tp8.py | 两阶段使用相同输入，先预填再测热缓存解码。4+4 基准可直连实例，TP8 可经网关。部署决策使用同一网关同一请求集。 |
+
+## 资源预算复核
+
+- TP8 的主机内存预算为 188.8 + 768 + 48 = **1004.8 GiB**，名义剩余 531.2 GiB，至少保留 256 GiB。双 TP4 每节点为 188.8 + 256 + 28 = **472.8 GiB**，按 768 GiB 剩 295.2 GiB，至少保留 128 GiB。以上估算不保证页表、锁页、驱动、文件缓存和临时峰值一定可容纳。
+- 按原配方的 306,557,453,640 字节设备权重预算，TP8 均分约 35.69 GiB/卡；TP4 的 CSF 预算 298,063,988,040 字节，均分约 69.40 GiB/卡。仅是权重量级，真实 rank 不均分，还有补齐、草稿、CUDA Graph、通信、视觉和工作区。正式容量用启动日志和持续负载实测确定。8 × 84 GB 的标称合计不能作为一块可任意分配的显存。
+- TP8 在 6000D 上可优先利用更多每卡余量做统一 KV；双 TP4 可以避开每步跨插槽同步。若两机型测试结果不同，不可把差异全部归因于并行方式。TP8 上游报告明确写的是双 EPYC 9K65、8 张 PRO 5000、PCIe SYS，无交换芯片；路线图中双 PEX89144 的描述属于另一份预测。
+
+## 数据核对
+
+在 [原始数据目录](upstream/bench/reports) 直接读取 JSON 并复核完成数、错误、分批标记和口径。以下为作者记录，不属于本机验收结果。
+
+| 文件 | 核实到的记录 | 解读 |
+|---|---|---|
+| matrix-hf4x2-v3-48of48.json | 48 项均记录 ok，两阶段均完成；64K×16 冷预填合计 68,056 tok/s，8K×32 热生成合计 3249.5 tok/s | 6000D 上的另一模型版本，CPU 也不同 |
+| matrix-tp8-rtx5000-48of48.json | 48 项均记录 ok，两阶段均完成；128K×1 热生成 751 tok/s，冷首字中位 1.684 s；8K×32 热生成 3228 tok/s | 对应 PRO 5000，热命中 100%，不代表任意会话 |
+| 两组 1Mx32 | 均标记 two_phase_multiwave，waves=[16,16] | 只证明两批各 16 路，不能推断同时 32 路 |
+| tp8_c48_1512g_mtp240_20261217.json | 512K×48 命中 45.83%，生成合计 120 tok/s，热首字中位约 193 秒；单路 48.9 tok/s，README 对应格为 90.2 | 数据和文档有差异。128K×48 的窗口速率 JSON 为 3216.9，README 为 3081.7。暂不作为生产承诺 |
+
+这些数据可供提出假设。仓库内的 JSON、图表和截图不能独立证明测试机器、模型权重或精度。最关键的复验是把两套模式固定在同一台 6000D、同一 1214 权重、相同 API 与负载上。精度测试不要只检查返回非空；近零采样不保证位级确定性。
+
+## 可重复检查和边界
+
+```bash
+cd /srv/hf/app/inference
+python3 -B -m unittest discover -s tests -v
+for script in *.sh ops/*.sh; do bash -n "$script" || exit 1; done
+sudo systemd-analyze verify ops/hf-engine@.service ops/hf-api@.service
+sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B -m pytest -p no:cacheprovider -q upstream/tests
+sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B prepare.py validate tp4
+sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B prepare.py validate tp8
+```
+
+云端已检查两套源码补丁可应用与重复验证、真实 Ignition 配方参数解析、uv 锁文件解析与安装预演、ShellCheck、systemd 用户模式静态检查、上游单测和本站离线测试。切换测试模拟 systemctl、runuser 和探针；网关测试使用本地 HTTP 模拟推理后端。云端是无目标 GPU 的 Debian 环境，未执行 Ubuntu 系统服务启动、完整 CUDA/Rust 构建、真实 1214 下载、模型导出、HTTPS、真实推理或吞吐复测。系统级 systemd 验证需要真机管理员权限。上架后按手册逐项验证。
