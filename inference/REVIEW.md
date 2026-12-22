@@ -19,7 +19,7 @@
 
 ## 资源预算复核
 
-- TP8 的主机内存预算为 188.8 + 768 + 48 = **1004.8 GiB**，名义剩余 531.2 GiB，至少保留 256 GiB。双 TP4 每节点为 188.8 + 256 + 28 = **472.8 GiB**，按 768 GiB 剩 295.2 GiB，至少保留 128 GiB。以上估算不保证页表、锁页、驱动、文件缓存和临时峰值一定可容纳。
+- TP8 的主机内存预算为 188.8 + 1024 + 48 = **1260.8 GiB**，名义剩余 275.2 GiB，预扣员工 32 GiB 后剩 **243.2 GiB**。为容纳 1 TiB 主机前缀缓存，将 TP8 最低余量由 256 调为 192 GiB。双 TP4 每节点为 188.8 + 384 + 28 = **600.8 GiB**，按 768 GiB 剩 167.2 GiB，预扣员工总额后全机剩 **302.4 GiB**，每节点至少保留 128 GiB。双 TP4 采用两份独立的主机缓存，无法在该保留量下分配每组 512 GiB。以上估算不保证页表、锁页、驱动、文件缓存和临时峰值一定可容纳。
 - 按原配方的 306,557,453,640 字节设备权重预算，TP8 均分约 35.69 GiB/卡；TP4 的 CSF 预算 298,063,988,040 字节，均分约 69.40 GiB/卡。仅是权重量级，真实 rank 不均分，还有补齐、草稿、CUDA Graph、通信、视觉和工作区。正式容量用启动日志和持续负载实测确定。8 × 84 GB 的标称合计不能作为一块可任意分配的显存。
 - TP8 在 6000D 上可优先利用更多每卡余量做统一 KV；双 TP4 可以避开每步跨插槽同步。若两机型测试结果不同，不可把差异全部归因于并行方式。TP8 上游报告明确写的是双 EPYC 9K65、8 张 PRO 5000、PCIe SYS，无交换芯片；路线图中双 PEX89144 的描述属于另一份预测。
 
@@ -36,16 +36,25 @@
 
 这些数据可供提出假设。仓库内的 JSON、图表和截图不能独立证明测试机器、模型权重或精度。最关键的复验是把两套模式固定在同一台 6000D、同一 1214 权重、相同 API 与负载上。精度测试不要只检查返回非空；近零采样不保证位级确定性。
 
+## 管理面和员工隔离
+
+- 管理面使用独立的本机端口、Unix 用户和 systemd 凭据。静态演示页面直接生成示例值。管理 API 要求 Bearer 密钥，参数交给单独的 systemd 一次性服务再次验证，服务只接受固定模式、参数区间和命令。浏览器不能指定命令、主机、挂载或模型路径。保护 root 持有的代码、单元、配置和密钥目录。面板账号可请求服务重启，应将它视为敏感运维账号。
+- 员工入口要求独立密钥和私有网桥，受员工和全局两级并发限制。容器禁止使用 host 网络、GPU、特权模式和 Docker socket。员工网络内的 HTTP 适用于同机可信应用，禁止将未审核的容器加入该网桥。资源组只限制加入的成员，CPU 配额不等于物理核隔离。
+- 在真机验证修改前后 memory.max、cpu.max、流式完成标志、来源 IP 和错误率。模拟回滚只能检验逻辑分支。断电、持续 OOM、权限异常、旧核心损坏等均可能需要手动恢复。先在隔离的维护窗口演练。
+
 ## 可重复检查和边界
 
 ```bash
 cd /srv/hf/app/inference
 python3 -B -m unittest discover -s tests -v
-for script in *.sh ops/*.sh; do bash -n "$script" || exit 1; done
-sudo systemd-analyze verify ops/hf-engine@.service ops/hf-api@.service
+for script in *.sh ops/*.sh workers/*.sh; do bash -n "$script" || exit 1; done
+sudo systemd-analyze verify ops/*.service ops/*.path workers/hfworkers.slice
+HF_API_GID="$(id -g hf-api)" docker compose -f workers/compose.yaml config --quiet
 sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B -m pytest -p no:cacheprovider -q upstream/tests
 sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B prepare.py validate tp4
 sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B prepare.py validate tp8
 ```
 
 云端已检查两套源码补丁可应用与重复验证、真实 Ignition 配方参数解析、uv 锁文件解析与安装预演、ShellCheck、systemd 用户模式静态检查、上游单测和本站离线测试。切换测试模拟 systemctl、runuser 和探针；网关测试使用本地 HTTP 模拟推理后端。云端是无目标 GPU 的 Debian 环境，未执行 Ubuntu 系统服务启动、完整 CUDA/Rust 构建、真实 1214 下载、模型导出、HTTPS、真实推理或吞吐复测。系统级 systemd 验证需要真机管理员权限。上架后按手册逐项验证。
+
+可选浏览器回归测试在装有 Python Playwright 和 Chromium 的开发机执行 `python3 -B tests/ui_check.py`。测试覆盖浅色桌面与手机、根目录免密预览、模拟切换、预算拦截、CSV、IP 搜索、真机登录分支和提交配置到临时目录。不会操作生产服务。Docker 测试检查 Compose 解析，并用模拟后端运行探针代码。实际网桥、cgroup 限制和 GPU 采集仍需真机验收。

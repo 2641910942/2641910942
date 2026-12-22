@@ -79,7 +79,7 @@ def chat(prompt, key, n=128, port=8000, barrier=None):
         conn.close()
 
 
-def smoke(mode, key, wait):
+def smoke(mode, key, wait, backends_only=False):
     deadline = time.monotonic() + wait
     while True:
         try:
@@ -92,7 +92,8 @@ def smoke(mode, key, wait):
     prompt = "Reply with the word READY only."
     for port in PORTS[mode]:
         chat(prompt, None, port=port)
-    print("Authenticated SSE OK", mode, chat(prompt, key))
+    if not backends_only:
+        print("Authenticated SSE OK", mode, chat(prompt, key))
 
 
 def batch(mode, key, concurrency, corpus, run_id, phase):
@@ -113,6 +114,7 @@ def batch(mode, key, concurrency, corpus, run_id, phase):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=PORTS)
+    ap.add_argument("--backends-only", action="store_true")
     ap.add_argument("--wait", type=int, default=0)
     ap.add_argument("--corpus", type=Path)
     ap.add_argument("--concurrency", type=int, choices=[1, 4, 8, 16, 32], default=1)
@@ -125,4 +127,4 @@ if __name__ == "__main__":
         for phase in ("first", "repeat"):
             batch(args.mode, key, args.concurrency, corpus, args.run_id, phase)
     else:
-        smoke(args.mode, key, args.wait)
+        smoke(args.mode, key, args.wait, args.backends_only)

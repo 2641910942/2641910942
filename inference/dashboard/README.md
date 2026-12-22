@@ -1,0 +1,81 @@
+# 推理控制台 · DeepSeek-V4.1-Flash-1214
+
+**现在体验**　下载 [index.html](index.html)，用浏览器打开即可。在 GitHub 文件页点右上角的下载按钮。浅色页面左上角有“模拟数据”标记，全程免密。点击“调整参数”，试着改缓存、切双 TP4 或改数字员工配额，再点“模拟应用”。所有数据为示例，刷新即复原。无需安装任何软件或填写任何密钥。
+
+![浅色推理总览，使用模拟数据](preview.png)
+
+![浅色参数页，使用模拟数据](settings.png)
+
+## 真机入口和三份凭据
+
+先按 [上架手册](../RUNBOOK.md) 完成账号、挂载、源码和 `sudo ./ops/install.sh`。在第一次启动 API 前执行以下命令。已运行的机器需在维护窗口排空请求并重启对应的 hf-api，才能启用新采集和员工入口。
+
+```bash
+cd /srv/hf/app/inference
+sudo ./ops/install-panel.sh
+sudo systemctl status hf-panel.service hf-tune.path hfworkers.slice --no-pager
+sudo -u hf-panel nvidia-smi -L
+```
+
+安装会创建 hf-panel 账号、配置目录、凭据和本机服务。安装器只启动管理面板、参数变更监听器和员工资源组。GPU 权限不足时检查驱动的设备节点属组，只授予采集所需权限。此时还未启动引擎，真机数据缺失属正常情况。按主手册导出核心并启动推理。要启用 Docker 员工，在启动 API 前先执行下文的网络安装。
+
+| 用途 | 地址 | 在服务器上的文件 |
+|---|---|---|
+| 看板管理员 | http://127.0.0.1:8787/ | `/srv/hf/secrets/panel.key`，仅管理员 |
+| 应用调用 | http://127.0.0.1:8000/v1 | `/srv/hf/secrets/api.key` |
+| Docker 员工 | http://hf-api:18000/v1 | `/srv/hf/secrets/workers.key`，启用员工时生成 |
+
+首次安装各服务时独立生成 32 字节随机密钥，重装保留已有文件。仅在受信任的服务器终端用 `sudo cat /srv/hf/secrets/panel.key` 查看管理密钥，复制到下方隧道对应的真机登录页。模型调用用单独的 API 密钥，模型名固定为 `DeepSeek-V4.1-Flash-1214`。不要把密钥提交 Git、发到对话、写进 URL、粘到演示页或截图中。管理密钥允许中断推理，只交给管理员。
+
+在个人电脑建立 SSH 转发，替换用户名和主机，保持终端运行。
+
+```bash
+ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 user@server
+```
+
+浏览器打开 [真机登录页](http://127.0.0.1:8787/)。登录只在当前页面内存中持有密钥，刷新或退出后重新登录。要演示可直接点“免密体验模拟看板”或打开 [/demo](http://127.0.0.1:8787/demo)。禁止将管理端口转发至公网。轮换管理密钥时原子替换文件，保持 root:root 0600，再执行 `sudo systemctl restart hf-panel.service`。重启不会撤销已提交的变更。
+
+## 读懂数据
+
+- 每 5 秒采集一次。吞吐趋势显示 5 分钟、1 小时、24 小时，支持 CSV 导出。SQLite 保留最近 24 小时的采样，图表和 CSV 按时间段分桶取平均。暂停只冻结当前浏览器的刷新。
+- 当前连接统计网关 TCP 连接，含空闲长连接。在途统计正在处理的聊天请求。连接明细按网关直接看到的 IP 聚合，可筛选。SSH、反向代理和 NAT 可能只显示本机或代理地址。不会信任客户端自报来源。最近约 512 个来源和活跃连接写入网关快照，重启后重计。历史数据库不保存 IP、提示词、响应正文或密钥。
+- 两个 TP4 分别采集并求和。Prefill 统计实际预填的 token，排除复用和填充。Decode 用引擎已提交 token 计数差除以时间。累计生成量包含首次采样时引擎已有计数及探针流量，随后按端口累加，检测到计数回退则重新起算增量。采集间断或重启会有误差，不用于计费。首次采样、计数重置、缺少指标时相应值显示“—”。
+- GPU KV 以引擎的逻辑 token 容量和可用量计算。主机前缀缓存按已驻留记录字节和配置上限显示。前缀命中率为各端口命中总数除以查询总数。GPU 表取自 nvidia-smi，内存来自 /proc/meminfo 和员工 cgroup。估算余量和实时可用内存会有差别。
+
+## 改参数和恢复
+
+真机登录后点“模型参数”。先确认两个实例组的核心都已导出并验收，再切换模式。每次只提交选中的模式及共享员工配额。默认 TP8 主机前缀缓存 1024 GiB，双 TP4 每组 384 GiB。按 32 GiB 调整，最低 64 GiB。显存预留每卡 1–8 GiB，步进 0.5 GiB，过低可能 OOM。支持均衡或吞吐优先调度。GPU KV 容量由引擎启动时分配。
+
+| 改动 | 生效方式 |
+|---|---|
+| 模式、主机缓存、显存预留、调度 | 排空并重启推理引擎和 API，运行缓存清空 |
+| 员工并发 | 排空并重启 API |
+| 员工 CPU、内存 | 更新整个员工组的配额，核对 cgroup 实际值，降低内存前至少留 2 GiB 余量 |
+
+先暂停上游任务，核对页面的变更清单、预计剩余内存和停机影响，再确认。后端仅接受白名单参数，检查模式、旧配置、余量和服务状态。需重启时检查核心并探测旧服务，入口暂时返回 503，最多等 90 秒排空。启动后验证各后端和带密钥的 SSE。失败时尝试恢复旧参数和原运行模式。重启或切换不会自动改开机默认模式。停电或回滚失败需要人工恢复。
+
+```bash
+sudo systemctl status hf-panel hf-tune.path hf-tune.service --no-pager
+sudo journalctl -u hf-panel -u hf-tune.service -n 80 --no-pager
+sudo systemctl show hfworkers.slice -p MemoryCurrent -p MemoryMax -p CPUQuotaPerSecUSec
+```
+
+检查 /srv/hf/config 下的 settings.json、workers.conf、result.json 和 drain 标志。未做过变更时使用 [默认参数](../settings.py)。若维护进程异常中断，先停止变更监听、确认没有操作在进行，保留配置和任务文件，核对两个模式的服务状态，按主手册恢复已验证的配置和服务。确认在途任务已处理后再清除残留排空标志、过期请求和过期运行状态，重新启动监听。系统重启后默认手动运行 `sudo systemctl start hfworkers.slice hf-tune.path hf-panel.service`，先验证数据盘和系统单元的启动顺序再考虑自启。
+
+## 接入 Docker 数字员工
+
+要求 rootful Docker Engine、Compose v2、systemd cgroup v2，未启用 userns-remap。先检查 VPN、路由、Docker 网络与 172.30.121.0/24 无冲突。新主机按 Docker 安装版本将 Docker 数据根、独立 containerd 镜像存储及员工业务卷规划到 /srv/hf 下，例如 docker、containerd 和 workers 子目录。用 docker info、containerd config dump 和 findmnt 核对实际路径。安装器不迁移已有 Docker 数据，也不覆盖主机守护进程配置。不要在数据盘未挂载时启动这些服务。
+
+```bash
+cd /srv/hf/app/inference
+sudo docker info
+ip route
+sudo docker network ls
+sudo ./workers/install.sh
+# 按主手册启动 1214 并通过 API 探测后执行
+sudo env HF_API_GID="$(id -g hf-api)" docker compose -f workers/compose.yaml run --rm probe
+```
+
+预期输出 `1214 worker API and SSE OK`，并在连接明细中看到来自私有网桥的容器 IP。若失败检查 br-hf-workers、API 日志、网桥到主机 18000 端口的防火墙规则和密钥组权限，不要开放外网或授予容器特权。员工网桥入口仅接受员工密钥。密钥轮换后需重启 API 并重建使用旧文件挂载的容器。
+
+[Compose 文件](../workers/compose.yaml) 提供接入探针和通用限制。具体员工应用镜像由业务选定。沿用 x-worker 的 cgroup_parent、私有网络和只读密钥挂载，应用从 WORKER_KEY_FILE 读出令牌，传入 OpenAI SDK 的 api_key。默认无 GPU、无外网、无宿主机 Docker socket。按需另行配置受控出口。仅给应用挂载其自己的工作目录，不能挂载整个数据盘。独立容器示例上限 4 GiB、2 核，整组硬上限 32 GiB、软阈值 24 GiB、CPU 时间相当于 16 个逻辑核，员工共享 8 路请求且计入总 32 路。配额不预分配内存，也不约束未加入该组的容器。上线用 docker inspect 和 systemd-cgls 核对实际父组。

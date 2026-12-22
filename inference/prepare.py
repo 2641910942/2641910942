@@ -10,6 +10,7 @@ import subprocess as sp
 import sys
 import tempfile
 
+import settings
 from runtime import (ROOT, FLARE, GIB, MODEL, REVISION, PORTS, core, inventory,
                      lock, plan, require)
 from sources import UP, ENGINE, FLASH, RECIPES, PIN
@@ -133,7 +134,7 @@ def export(mode):
     out.parent.mkdir(exist_ok=True)
     require(not out.exists() and not out.with_suffix(".json").exists(), "archive old artifact first")
     require(shutil.disk_usage(ROOT).free >= 1600 * GIB, "need 1600 GiB free after weights")
-    instances = plan(mode, *inventory())
+    instances = plan(mode, *inventory(), settings.load())
     sp.run([FLARE, "doctor"], check=True)
     sp.run([sys.executable, FILE.with_name("runtime.py"), "peers", mode], check=True)
     os.environ.update(HF_HUB_OFFLINE="1", HYPERFLARE_DISABLE_FUSED_MHC_ONESHOT="0" if mode == "tp8" else "1",

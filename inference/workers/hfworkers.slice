@@ -1,0 +1,13 @@
+[Unit]
+Description=Combined budget for CPU-only Docker workers
+
+[Slice]
+CPUAccounting=yes
+CPUWeight=25
+CPUQuota=1600%
+MemoryAccounting=yes
+MemoryHigh=24G
+MemoryMax=32G
+MemorySwapMax=0
+IOWeight=25
+TasksMax=8192

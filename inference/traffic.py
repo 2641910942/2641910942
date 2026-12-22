@@ -1,0 +1,53 @@
+"""Connection accounting at the HTTP gateway. No request or response bodies."""
+import collections
+import threading
+import time
+
+import settings
+
+
+class Traffic:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.rows = collections.OrderedDict()
+        self.started = time.time()
+
+    def change(self, peer, event, worker=None, code=0, duration=0):
+        now = time.time()
+        with self.lock:
+            if peer not in self.rows:
+                if len(self.rows) >= 512:
+                    old = next((p for p, r in self.rows.items() if not r["tcp"]), None)
+                    if old is not None:
+                        self.rows.pop(old)
+                self.rows[peer] = dict(ip=peer, tcp=0, active=0, requests=0, errors=0,
+                                       workers=0, last=now, kind="连接", latency=None)
+            self.rows.move_to_end(peer)
+            row = self.rows[peer]
+            row["last"] = now
+            if event in ("open", "close"):
+                row["tcp"] += 1 if event == "open" else -1
+            elif event == "start":
+                row["requests"] += 1
+                row["active"] += 1
+                row["workers"] += int(worker)
+                row["kind"] = "数字员工" if worker else "API"
+            elif event == "end":
+                row["active"] -= 1
+                row["workers"] -= int(worker)
+                row["errors"] += int(not 200 <= code < 400)
+                row["latency"] = round(duration, 3)
+
+    def snapshot(self, mode):
+        with self.lock:
+            peers = [dict(row) for row in self.rows.values()]
+        return dict(mode=mode, time=time.time(), since=self.started, peers=peers,
+                    **{k: sum(p[k] for p in peers) for k in ("tcp", "active", "workers")})
+
+    def record(self, mode):
+        while True:
+            try:
+                settings.write_json(settings.LIVE, self.snapshot(mode))
+            except OSError as exc:
+                print("telemetry:", exc, flush=True)
+            time.sleep(1)

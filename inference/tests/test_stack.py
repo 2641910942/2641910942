@@ -30,7 +30,7 @@ def group(csv):
 
 class Planning(unittest.TestCase):
     def test_two_profiles_and_launch_scripts(self):
-        for mode, count, reserve, concurrency in [("tp4", 2, 295.2, 16), ("tp8", 1, 531.2, 32)]:
+        for mode, count, reserve, concurrency in [("tp4", 2, 167.2, 16), ("tp8", 1, 275.2, 32)]:
             instances = rt.plan(mode, group(cards()), RAM)
             self.assertEqual(len(instances), count)
             self.assertEqual(instances[0].projected_free_ram_gib, reserve)

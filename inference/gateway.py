@@ -1,5 +1,12 @@
 """Private, single-model Chat Completions API. Put TLS ingress in front."""
+import hmac
 import io
+import ipaddress
+import socket
+import time
+
+import settings
+from traffic import Traffic
 import json
 from pathlib import Path
 import re
@@ -14,6 +21,8 @@ import standalone_4x2_router as upstream
 import tf500_dual_proxy as dp
 
 KEY = Path("/srv/hf/secrets/api.key")
+WORKER_KEY = KEY.with_name("workers.key")
+WORKER_LIMIT = 8
 MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -30,9 +39,13 @@ class ModelProbe(dp.BackendModeProbe):
         return ok and name == MODEL, name
 
 
-def server(ports, key, listen=8000, limit=32):
+def server(ports, key, listen=8000, limit=32, *, worker_key=None, worker_limit=WORKER_LIMIT):
     if not key:
         raise ValueError("Missing API key")
+    if worker_key is not None and (not worker_key or worker_key == key):
+        raise ValueError("Use a separate, nonempty worker key")
+    traffic = Traffic()
+    worker_tokens = threading.BoundedSemaphore(worker_limit)
     probe = ModelProbe(host="127.0.0.1", tp8_port=0, hf_ports=ports, cache_ttl_s=2)
     router = dp.HyperFlareDualRouter(ports=ports, max_inflight=limit // len(ports))
     probe.on_backend_switch(router.reset)
@@ -40,6 +53,39 @@ def server(ports, key, listen=8000, limit=32):
     base = upstream.make_streaming_router_handler(probe, router, api_key=key)
 
     class Handler(base):
+        def setup(self):
+            super().setup()
+            traffic.change(self.client_address[0], "open")
+
+        def handle(self):
+            try:
+                super().handle()
+            except (ConnectionResetError, BrokenPipeError):
+                # A client can close an idle keep-alive connection between requests.
+                self.close_connection = True
+
+        def finish(self):
+            try:
+                super().finish()
+            finally:
+                traffic.change(self.client_address[0], "close")
+
+        def send_response(self, code, message=None):
+            self.status_code = code
+            super().send_response(code, message)
+
+        def _check_auth(self):
+            # Called again by the upstream handler. Re-evaluate each keep-alive request.
+            auth = self.headers.get("Authorization", "")
+            supplied = (auth[7:] if auth.lower().startswith("bearer ")
+                        else self.headers.get("x-api-key", "")).strip()
+            if not supplied.isascii():
+                return False
+            self.worker = worker_key is not None and hmac.compare_digest(supplied, worker_key)
+            if getattr(self.server, "bridge", False):
+                return self.worker
+            return self.worker or super()._check_auth()
+
         def _handle(self):
             self.connection.settimeout(65)
             if not self._check_auth():
@@ -57,6 +103,28 @@ def server(ports, key, listen=8000, limit=32):
             size = int(lengths[0])
             if not 0 < size <= MAX_BYTES:
                 return self._send_json(413, {"error": "invalid request size"})
+            if settings.DRAIN.exists():
+                return self._send_json(503, {"error": "model maintenance"})
+            start = time.monotonic()
+            ip = self.client_address[0]
+            self.status_code = 0
+            traffic.change(ip, "start", self.worker)
+            try:
+                return self._admit(size)
+            finally:
+                traffic.change(ip, "end", self.worker, self.status_code, time.monotonic() - start)
+
+        def _admit(self, size):
+            if not self.worker:
+                return self._chat(size)
+            if not worker_tokens.acquire(blocking=False):
+                return self._send_json(429, {"error": "worker capacity reached"})
+            try:
+                return self._chat(size)
+            finally:
+                worker_tokens.release()
+
+        def _chat(self, size):
             if not tokens.acquire(blocking=False):
                 return self._send_json(429, {"error": "at capacity"})
             try:
@@ -76,9 +144,40 @@ def server(ports, key, listen=8000, limit=32):
             finally:
                 tokens.release()
 
-    return upstream.StreamingRouterHTTPServer(("127.0.0.1", listen), Handler)
+    api = upstream.StreamingRouterHTTPServer(("127.0.0.1", listen), Handler)
+    api.traffic = traffic
+    return api
+
+
+class WorkerBridge(upstream.StreamingRouterHTTPServer):
+    bridge = True
+    subnet = ipaddress.ip_network("172.30.121.0/24")
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"br-hf-workers\x00")
+        super().server_bind()
+
+    def verify_request(self, request, client_address):
+        return ipaddress.ip_address(client_address[0]) in self.subnet
+
+
+def serve_workers(handler):
+    # Use a second socket on the same handler to preserve the container IP, quotas and sticky routing.
+    while True:
+        try:
+            with WorkerBridge(("172.30.121.1", 18000), handler) as bridge:
+                bridge.serve_forever()
+        except OSError as exc:
+            print(f"worker bridge unavailable: {exc}", flush=True)
+            time.sleep(30)
 
 
 if __name__ == "__main__":
-    with server(PORTS[sys.argv[1]], read_key()) as api:
+    workers = read_key(WORKER_KEY) if WORKER_KEY.exists() else None
+    mode = sys.argv[1]
+    with server(PORTS[mode], read_key(), worker_key=workers, worker_limit=settings.load()["jobs"]) as api:
+        if settings.LIVE.parent.exists():
+            threading.Thread(target=api.traffic.record, args=(mode,), daemon=True).start()
+        if workers:
+            threading.Thread(target=serve_workers, args=(api.RequestHandlerClass,), daemon=True).start()
         api.serve_forever()

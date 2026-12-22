@@ -49,7 +49,12 @@ nvidia-smi topo -p2p w
 │   ├── build/                    venv、依赖清单、锁文件
 │   ├── cores/                    TP4、TP8 的独立 safetensors 和 JSON
 │   └── tmp/                      编译和导出临时文件
-├── secrets/                     root 管理的 API 密钥和可选 TLS 材料
+├── secrets/                     API、面板、员工密钥和可选 TLS 材料
+├── config/                      生效参数、资源组设置、维护标志与结果
+├── panel/                       管理请求和 24 小时指标库
+├── telemetry/                   网关实时连接快照
+├── workers/                     员工私有业务卷，按应用创建
+├── docker/、containerd/         新机规划的容器存储，需在 Docker 安装时配置
 ├── logs/                        服务、构建和导出日志
 └── results/                     脱敏语料、拓扑与验收结果
 ```
@@ -73,7 +78,7 @@ sudo -u hf -H ./start-tp4.sh --check
 sudo -u hf -H ./start-tp8.sh --check
 ```
 
-如果账号已存在，先核对用户组、HOME 和目录权限，不要复用其他应用的账号。若无 render 组，先核对驱动设备的实际所属组。确保根目录和代码目录 root 持有、两位服务用户可穿越并读取代码、不能改写代码。私有仓库使用已授权的 Git 凭据。不要在命令行嵌入 token。上面的检查要求 GPU 空闲且主机内存足够，只检查配置和空闲状态。
+如果账号已存在，先核对用户组、HOME 和目录权限，不要复用其他应用的账号。若无 render 组，先核对驱动设备的实际所属组。确保根目录和代码目录 root 持有、服务用户 hf、hf-api 和安装面板后的 hf-panel 可穿越并读取代码、不能改写代码。私有仓库使用已授权的 Git 凭据。不要在命令行嵌入 token。上面的检查要求 GPU 空闲且主机内存足够，只检查配置和空闲状态。
 
 ## 3. 构建并取得 1214
 
@@ -83,13 +88,32 @@ sudo -u hf -H ./start-tp8.sh --check
 cd /srv/hf/app/inference
 sudo -u hf -H bash -c 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"; uv --version; rustc --version; nvcc --version; nvidia-smi -L'
 sudo ./ops/install.sh
+sudo ./ops/install-panel.sh
 sudo systemd-run --wait --collect --pipe --uid=hf --setenv=HOME=/srv/hf/data \
   --working-directory="$PWD" "$PWD/ops/build.sh"
 sudo -u hf -H /srv/hf/data/src/engine/flare-cli/target/release/flare doctor
 sudo -u hf -H ./download-1214.sh
 ```
 
-服务安装只生成受限密钥、链接两个 unit、重新加载 systemd，不自动启动。编译依赖 GitHub、crates.io、PyPI、PyTorch cu132、Rust 工具源和官方 Hugging Face/Xet 数据源。确认网络访问和软件授权。需要长时间运行时使用管理机 tmux 并在 `/srv/hf/logs` 保存输出。构建脚本使用 16 个编译作业，运行两套配方解析、上游与本站离线测试。源目录若有意外改动会拒绝覆盖。模型下载过程和离线核验详见 [权重说明](weights/README.md)。
+基础安装生成 api.key 并链接推理单元。面板安装生成独立的 panel.key，启动面板、变更监听和员工资源组。两个安装器都不会启动 GPU 推理。请按 [面板和 Docker 手册](dashboard/README.md) 验证登录，配置容器存储后，在首次启动 API 前执行 `sudo ./workers/install.sh` 启用员工专用网桥和 workers.key。未安装 Docker 时先跳过员工步骤。三份密钥只存放在机器上。
+
+编译依赖 GitHub、crates.io、PyPI、PyTorch cu132、Rust 工具源和官方 Hugging Face/Xet 数据源。确认网络访问和软件授权。需要长时间运行时使用管理机 tmux 并在 `/srv/hf/logs` 保存输出。构建脚本使用 16 个编译作业，运行两套配方解析、上游与本站离线测试。源目录若有意外改动会拒绝覆盖。模型下载过程和离线核验详见 [权重说明](weights/README.md)。
+
+内存预检失败时，先用 numastat -m 排查 NUMA 不均和已有作业。要在首次启动前降低主机缓存，可在基础安装和面板安装后、引擎完全停止且无已保存配置时执行以下示例，随后重跑检查。已保存配置的机器先备份并核对原值，避免覆盖。正常运行后在面板调节。
+
+```bash
+sudo python3 -B - <<'PYCONFIG'
+import settings as s
+if s.ACTIVE.exists():
+    raise SystemExit("已有配置，停止")
+cfg = s.load()
+cfg["tp8"]["cache"] = 960
+cfg["tp4"]["cache"] = 352
+s.write_json(s.ACTIVE, s.validate(cfg), 0o644)
+PYCONFIG
+sudo -u hf -H ./start-tp8.sh --check
+sudo -u hf -H ./start-tp4.sh --check
+```
 
 ## 4. 空机导出，先 TP8 后 TP4
 
@@ -116,7 +140,7 @@ sudo ./start-tp8.sh --status
 sudo ls -lh /srv/hf/logs
 ```
 
-先在隔离环境验收，入口只监听 127.0.0.1:8000。网关检查主密钥、限制 32 个在途请求和 16 MiB 请求体，支持带 Content-Length 的 JSON 输入、普通响应和流式 SSE。仅开放 `GET /v1/models`、`POST /v1/chat/completions`。实例端口没有二次鉴权，主机应为可信单用途机器，禁止其他租户共享。不要直接转发 30000–30002。
+先在隔离环境验收，主入口只监听 127.0.0.1:8000。启用数字员工时另有 172.30.121.1:18000，仅绑定 br-hf-workers。运行 [员工探针](dashboard/README.md#接入-docker-数字员工)，核对面板上员工 IP、活动请求与实际配额。网关检查主密钥、限制 32 个在途请求和 16 MiB 请求体，支持带 Content-Length 的 JSON 输入、普通响应和流式 SSE。仅开放 `GET /v1/models`、`POST /v1/chat/completions`。实例端口没有二次鉴权，主机仅供可信推理服务和隔离的员工容器使用，禁止其他租户共享。不要直接转发 30000–30002。
 
 开发机用 SSH 私有隧道，或按 [示例](ops/nginx.conf.example) 在 VPN 内启用 TLS，并先替换示例地址、证书、访问网段，执行 `nginx -t`。只开放受信任来源，严格保护管理入口。不要把这个共享密钥网关直接投入多租户公网；需要另外部署分客户鉴权、计费配额、审计、模型访问和内容治理。
 
@@ -162,7 +186,9 @@ done
 
 ## 7. 运行和恢复
 
+面板操作前先读 [改参数和恢复](dashboard/README.md#改参数和恢复)。API 使用 api.key，管理员登录使用 panel.key，员工组使用 workers.key。持续监测员工和引擎同时满载的情形。单独测引擎时暂停员工请求，额外再做一轮混合负载。
+
 - 观察 `nvidia-smi dmon`、`numastat -m`、`vmstat 5`、`free -h`、`df -h /srv/hf`、`journalctl -k` 和 `/srv/hf/logs`。每个后端检查 `/health` 与 `/metrics`，定时以探针验证 API。限制日志大小，定期轮转，实例异常退出会由 systemd 限次重启。双 TP4 的两个进程统一托管，任一退出会一起重启，不能视为高可用集群。
 - 选定模式并完成重启演练后才考虑开机自启。只启用一个 API 模板，例如 `sudo systemctl enable hf-api@tp8.service`。它会拉起对应引擎。更换默认时先 disable 前一个再 enable 新的。若数据盘晚于 systemd 读取单元挂载，外部符号链接可能无法在引导时解析；先验开机顺序，不能保证时保持手动启动，或由系统管理员将单元副本安装到系统盘。
 - 切换失败先检查 `systemctl status hf-engine@tp8 hf-api@tp8`、磁盘、服务日志和端口。手工恢复时先 `sudo ./start-tp8.sh --stop`，确认资源释放，复查旧核心后 `sudo ./start-tp4.sh --start`，反方向同理。脚本只处理自己名下服务，不会杀无关进程。切换前请自行通过入口排空请求。
-- 密钥轮换时在同目录生成 32 字节随机十六进制新文件，root:hf-api、0640，原子替换并重启当前 API 单元，撤销旧密钥并复测。数据迁移要保护密钥、签名和令牌。保留软硬链接、权限、属主与独立加密备份，不向 Git 提交数据目录。
+- 主 API 密钥轮换时在同目录生成 32 字节随机十六进制新文件，root:hf-api、0640，原子替换并重启当前 API 单元，撤销旧密钥并复测。数据迁移要保护密钥、签名和令牌。保留软硬链接、权限、属主与独立加密备份，不向 Git 提交数据目录。
