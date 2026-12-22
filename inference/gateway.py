@@ -1,18 +1,18 @@
 """Private, single-model Chat Completions API. Put TLS ingress in front."""
+from contextvars import ContextVar
 import hmac
-import io
 import ipaddress
+import re
+import select
 import socket
+import sys
+import threading
 import time
 
 import access
+from admission import Admission, Rejected
 import settings
 from traffic import Traffic
-import json
-import re
-import sys
-import threading
-
 from runtime import MODEL, PORTS
 from sources import UP
 
@@ -22,7 +22,7 @@ import tf500_dual_proxy as dp
 
 KEY = access.KEY
 WORKER_KEY = KEY.with_name("workers.key")
-WORKER_LIMIT = 8
+WORKER_LIMIT = settings.DEFAULT["jobs"]
 MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -49,17 +49,36 @@ class ModelProbe(dp.BackendModeProbe):
         return ok and name == MODEL, name
 
 
-def server(ports, key, listen=8000, limit=32, *, host="127.0.0.1", worker_key=None, worker_limit=WORKER_LIMIT):
+def gate_options(cfg):
+    return dict(limit=cfg["limit"], worker_limit=cfg["jobs"], queue_limit=cfg["queueLimit"],
+                api_wait=cfg["apiWait"], worker_wait=cfg["workerWait"])
+
+
+def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="127.0.0.1",
+           worker_key=None, worker_limit=WORKER_LIMIT, queue_limit=settings.DEFAULT["queueLimit"],
+           api_wait=settings.DEFAULT["apiWait"], worker_wait=settings.DEFAULT["workerWait"]):
     if not key:
         raise ValueError("Missing API key")
     if worker_key is not None and (not worker_key or worker_key == key):
         raise ValueError("Use a separate, nonempty worker key")
-    traffic = Traffic()
-    worker_tokens = threading.BoundedSemaphore(worker_limit)
+    gate = Admission(ports, limit, worker_limit, queue_limit, api_wait, worker_wait)
+    traffic = Traffic(gate)
     probe = ModelProbe(host="127.0.0.1", tp8_port=0, hf_ports=ports, cache_ttl_s=2)
-    router = dp.HyperFlareDualRouter(ports=ports, max_inflight=limit // len(ports))
+    current = ContextVar("gateway_request")
+
+    class Router(dp.HyperFlareDualRouter):
+        def acquire(self, path, payload, *, healthy_ports, raw_len, headers):
+            if not isinstance(payload, dict) or payload.get("model") != MODEL:
+                raise Rejected(400, f"expected JSON for {MODEL}")
+            route = super().acquire
+
+            def choose(eligible):
+                return route(path, payload, healthy_ports=eligible, raw_len=raw_len, headers=headers)
+
+            return gate.acquire(current.get(), payload, healthy_ports, choose)
+
+    router = Router(ports=ports, max_inflight=gate.per_port)
     probe.on_backend_switch(router.reset)
-    tokens = threading.BoundedSemaphore(limit)
     base = upstream.make_streaming_router_handler(probe, router, api_key=key)
 
     class Handler(base):
@@ -83,6 +102,8 @@ def server(ports, key, listen=8000, limit=32, *, host="127.0.0.1", worker_key=No
         def send_response(self, code, message=None):
             self.status_code = code
             super().send_response(code, message)
+            if code == 429 and getattr(self, "overloaded", False):
+                self.send_header("Retry-After", "2")
 
         def _check_auth(self):
             # Called again by the upstream handler. Re-evaluate each keep-alive request.
@@ -128,34 +149,26 @@ def server(ports, key, listen=8000, limit=32, *, host="127.0.0.1", worker_key=No
             # Count the request before checking maintenance so drain cannot miss it.
             if settings.DRAIN.exists():
                 return self._send_json(503, {"error": "model maintenance"})
-            if not self.worker:
-                return self._chat(size)
-            if not worker_tokens.acquire(blocking=False):
-                return self._send_json(429, {"error": "worker capacity reached"})
+            poll = select.poll()
+            poll.register(self.connection, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
             try:
-                return self._chat(size)
-            finally:
-                worker_tokens.release()
-
-        def _chat(self, size):
-            if not tokens.acquire(blocking=False):
-                return self._send_json(429, {"error": "at capacity"})
-            try:
-                data = self.rfile.read(size)
-                try:
-                    obj = json.loads(data)
-                except (ValueError, RecursionError):
-                    obj = None
-                if len(data) != size or not isinstance(obj, dict) or obj.get("model") != MODEL:
-                    return self._send_json(400, {"error": f"expected JSON for {MODEL}"})
-                # The upstream handler parses the original body to derive prefix affinity.
-                original, self.rfile = self.rfile, io.BytesIO(data)
-                try:
-                    return super()._handle()
-                finally:
-                    self.rfile = original
-            finally:
-                tokens.release()
+                with gate.request(self.worker, size, lambda: bool(poll.poll(0))) as ticket:
+                    token = current.set(ticket)
+                    try:
+                        # The upstream handler parses once and passes the original bytes
+                        # through unchanged, including tools, message history and SSE flags.
+                        return super()._handle()
+                    finally:
+                        current.reset(token)
+            except Rejected as exc:
+                if exc.status == 499:
+                    self.status_code = 499
+                    self.close_connection = True
+                    return
+                self.overloaded = exc.status == 429
+                self._send_json(exc.status, {"error": str(exc)})
+            except RecursionError:
+                self._send_json(400, {"error": "JSON nesting too deep"})
 
     if host != "127.0.0.1" and not access.private(host):
         raise ValueError("Only a local or private address is allowed")
@@ -190,13 +203,18 @@ def serve_workers(handler):
 if __name__ == "__main__":
     workers = read_key(WORKER_KEY) if WORKER_KEY.exists() else None
     mode = sys.argv[1]
-    binding, key, jobs = access.load(), read_key(), settings.load()["jobs"]
+    binding, key, cfg = access.load(), read_key(), settings.load()
     host, port = access.check_local(binding["base"])
-    with server(PORTS[mode], key, listen=port, host=host, worker_key=workers, worker_limit=jobs) as api:
+    with server(PORTS[mode], key, listen=port, host=host, worker_key=workers, **gate_options(cfg)) as api:
         api.traffic.access = access.identity(binding, key)
-        api.traffic.jobs = jobs
+        api.traffic.jobs = cfg["jobs"]
+        stop = threading.Event()
+        threading.Thread(target=api.traffic.gate.monitor, args=(stop,), daemon=True).start()
         if settings.LIVE.parent.exists():
             threading.Thread(target=api.traffic.record, args=(mode,), daemon=True).start()
         if workers:
             threading.Thread(target=serve_workers, args=(api.RequestHandlerClass,), daemon=True).start()
-        api.serve_forever()
+        try:
+            api.serve_forever()
+        finally:
+            stop.set()

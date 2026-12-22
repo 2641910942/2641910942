@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import apply_settings as controller
 import gateway
+from engine_metrics import parse
 import panel
 import probe
 import runtime
@@ -29,7 +30,7 @@ flare_http_requests_total{api="chat"} 5
 
 class Metrics(unittest.TestCase):
     def test_two_ports_and_counter_resets(self):
-        row = panel.parse(DATA)
+        row = parse(DATA)
         self.assertNotIn("http_requests_total", row)
         first = panel.aggregate({1: row, 2: row}, {}, 10)
         self.assertIsNone(first["prefill"])
@@ -156,7 +157,7 @@ class Tuning(unittest.TestCase):
     def test_authenticated_api_and_persistence(self):
         db = self.tmp / "panel.sqlite"
         collector = panel.Collector(db)
-        with patch.object(panel, "metrics", return_value=panel.parse(DATA)), patch.object(panel, "gpus", return_value=[]), \
+        with patch.object(panel, "metrics", return_value=parse(DATA)), patch.object(panel, "gpus", return_value=[]), \
                 patch.object(panel, "host", return_value=dict(total=1536, workers=2)):
             collector.sample()
         self.assertEqual(panel.Collector(db).previous["tokens"], 125)

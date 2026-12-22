@@ -100,7 +100,7 @@ class AccessFlow(unittest.TestCase):
     def activate(self):
         cfg, key = access.load(), gateway.read_key(access.KEY)
         host, port = access.check_local(cfg["base"])
-        api = self.restarter.enter_context(live(gateway.server(runtime.PORTS["tp8"], key, port, host=host, worker_limit=s.load()["jobs"])))
+        api = self.restarter.enter_context(live(gateway.server(runtime.PORTS["tp8"], key, port, host=host, **gateway.gate_options(s.load()))))
         self.api = api
         api.traffic.access = access.identity(cfg, key)
         api.traffic.jobs = s.load()["jobs"]

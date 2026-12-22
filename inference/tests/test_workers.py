@@ -68,7 +68,7 @@ class WorkerAccess(unittest.TestCase):
             with live(ThreadingHTTPServer(("127.0.0.1", 0), BusyBackend)) as node:
                 node.model, node.events = MODEL, []
                 with live(gateway.server([node.server_port], KEY, 0, limit, worker_key=WORKER,
-                                         worker_limit=1)) as api, ThreadPoolExecutor(1) as pool:
+                                         worker_limit=1, queue_limit=0)) as api, ThreadPoolExecutor(1) as pool:
                     first = pool.submit(completion, api.server_port, WORKER, "busy")
                     try:
                         self.assertTrue(entered.wait(4))

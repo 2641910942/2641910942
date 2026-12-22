@@ -7,7 +7,8 @@ import settings
 
 
 class Traffic:
-    def __init__(self):
+    def __init__(self, gate=None):
+        self.gate = gate
         self.lock = threading.Lock()
         self.rows = collections.OrderedDict()
         self.started = time.time()
@@ -43,7 +44,7 @@ class Traffic:
         with self.lock:
             peers = [dict(row) for row in self.rows.values()]
         return dict(mode=mode, time=time.time(), since=self.started, peers=peers,
-                    access=self.access, jobs=self.jobs,
+                    access=self.access, jobs=self.jobs, admission=self.gate.snapshot() if self.gate else None,
                     **{k: sum(p[k] for p in peers) for k in ("tcp", "active", "workers")})
 
     def record(self, mode):

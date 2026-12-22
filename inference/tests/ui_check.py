@@ -41,6 +41,9 @@ def demo(page):
         page.fill("#ram", "128")
         assert page.is_disabled("#review")
         page.fill("#ram", "32")
+        page.fill("#limit", "8")
+        page.fill("#queueLimit", "12")
+        assert "需要重启 API 网关" in page.inner_text("#budget")
         page.click('[data-mode="tp4"]')
         assert "302.4" in page.inner_text("#budget")
         page.click("#review")
@@ -54,6 +57,8 @@ def demo(page):
         assert header == "unix,prefill_tps,decode_tps,tcp,hit_pct,generated_tokens_total"
         assert rows and all(len(row.split(",")) == 6 for row in rows)
         page.click('nav [data-nav="users"]')
+        expect(page.locator("#admission")).to_contain_text("3 / 12")
+        expect(page.locator("#admission")).to_contain_text("30002")
         page.fill("#search", "172.30")
         assert page.locator("#peers tr").count() == 3
         page.click('nav [data-nav="access"]')
@@ -149,6 +154,23 @@ def gateway_ui(page):
         assert flow.api.server_port == access.endpoint(base)[1]
         assert probe.get(flow.api.server_port, "/v1/models", value)[0] == 200
         assert probe.get(flow.api.server_port, "/v1/models", flow.initial)[0] == 401
+        page.click("#pause")
+        page.click("#action")
+        page.fill("#limit", "25")
+        page.fill("#queueLimit", "80")
+        page.fill("#apiWait", "45")
+        page.fill("#workerWait", "360")
+        page.click("#review")
+        assert "需要重启 API 网关" in page.inner_text("#summary")
+        with page.expect_response("**/api/apply") as response:
+            page.click("#apply")
+        assert response.value.status == 202
+        with patch.object(control, "host", return_value=dict(total=1536, workers=8)):
+            control.main()
+        live_gate = flow.api.traffic.gate.snapshot()
+        assert [live_gate[k] for k in ("limit", "queueLimit", "apiWait", "workerWait")] == [25, 80, 45, 360]
+        page.click("#refresh")
+        expect(page.locator("#alert")).to_contain_text("排队配置")
         page.click("#pause")
         page.click("#action")
         page.fill("#cache", "960")

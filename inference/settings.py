@@ -20,7 +20,9 @@ GIB = 1 << 30
 PORTS = {"tp4": (30001, 30002), "tp8": (30000,)}
 HEADROOM = {"tp4": 256, "tp8": 192}
 
+QUEUE_DEFAULTS = {"limit": 32, "queueLimit": 128, "apiWait": 120, "workerWait": 600}
 DEFAULT = {
+    **QUEUE_DEFAULTS,
     "tp8": {"cache": 1024, "reserve": 4.5, "policy": "balanced"},
     "tp4": {"cache": 384, "reserve": 2, "policy": "balanced"},
     "ram": 32, "cpu": 16, "jobs": 8,
@@ -80,7 +82,8 @@ def write_json(path, obj, perm=0o640, *, durable=True):
 def validate(cfg):
     if not isinstance(cfg, dict) or cfg.keys() != DEFAULT.keys():
         raise ValueError("配置字段不完整")
-    for field, low, high in (("ram", 8, 128), ("cpu", 1, 32), ("jobs", 1, 24)):
+    for field, low, high in (("ram", 8, 128), ("cpu", 1, 32), ("jobs", 1, 24),
+                             ("limit", 1, 32), ("queueLimit", 0, 128), ("apiWait", 1, 600), ("workerWait", 1, 1800)):
         if type(cfg[field]) is not int or not low <= cfg[field] <= high:
             raise ValueError(f"{field} 超出范围")
     for mode, cap in (("tp8", 1024), ("tp4", 384)):
@@ -106,7 +109,12 @@ def budget(mode, cfg, total=1536):
 
 
 def load():
-    return validate(json.loads(ACTIVE.read_text())) if ACTIVE.exists() else deepcopy(DEFAULT)
+    if not ACTIVE.exists():
+        return deepcopy(DEFAULT)
+    cfg = json.loads(ACTIVE.read_text())
+    if isinstance(cfg, dict) and cfg.keys() == DEFAULT.keys() - QUEUE_DEFAULTS.keys():
+        cfg.update(QUEUE_DEFAULTS)
+    return validate(cfg)
 
 
 def check_budget(mode, cfg, total):

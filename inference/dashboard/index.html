@@ -347,6 +347,10 @@ let config = {
   ram: 32,
   cpu: 16,
   jobs: 8,
+  limit: 32,
+  queueLimit: 128,
+  apiWait: 120,
+  workerWait: 600,
 };
 let simMode = "tp8",
   tick = 0,
@@ -403,6 +407,9 @@ function simulated() {
     power: 316 + ((i * 71 + tick * 3) % 94),
   }));
   const kv = n == 1 ? 34200000 : 21280000;
+  const running = Math.min(config.limit, sum("active"));
+  const waiting = Math.min(config.queueLimit, sum("active") - running);
+  const budget = (n === 1 ? 24 : 8) * 1048576;
   return {
     access: simAccess,
     history,
@@ -416,7 +423,28 @@ function simulated() {
     tcp: sum("tcp"),
     workers: Math.min(3, config.jobs),
     inflight: sum("active"),
-    active: sum("active"),
+    active: running,
+    admission: {
+      running,
+      waiting,
+      limit: config.limit,
+      queueLimit: config.queueLimit,
+      workerWaiting: Math.min(waiting, config.jobs, 3),
+      oldest: waiting ? 1.7 : 0,
+      rejected: 0,
+      expired: 0,
+      cancelled: 0,
+      pools: Object.fromEntries(
+        Array.from({ length: n }, (_, i) => {
+          const active = Math.floor((running + n - 1 - i) / n);
+          const reserved = active * 376832;
+          return [
+            n === 1 ? 30000 : 30001 + i,
+            { active, budget, reserved, available: budget - reserved, fresh: true },
+          ];
+        })
+      ),
+    },
     queued: 0,
     prefill: last[1],
     decode: last[2],
@@ -433,7 +461,7 @@ function simulated() {
       port: n == 1 ? 30000 : 30001 + i,
       ok: true,
       metrics: {
-        active_requests: Math.ceil(sum("active") / n),
+        active_requests: Math.floor((running + n - 1 - i) / n),
         total_kv_tokens: kv / n,
         generated_tokens_total: Math.floor(simTokens / n),
       },
@@ -651,7 +679,7 @@ function render(first) {
   } else if (page === "gpu") {
     $("content").innerHTML = gpuTable(false) + engineTable();
   } else if (page === "users") {
-    $("content").innerHTML = peerTable(false);
+    $("content").innerHTML = '<div id="admission"></div>' + peerTable(false);
     $("search").oninput = (e) => {
       filter = e.target.value;
       showPeers();
@@ -671,7 +699,7 @@ function summaryCards(d) {
   return `<div class="stats">
     ${card("users", "当前连接", fmt(d.tcp), "TCP", `在途 ${fmt(d.inflight)}　·　员工 ${fmt(d.workers)}`, blue, 3)}
     ${card("trend", "Prefill 速度", fmt(d.prefill), "tok/s", "不含已复用的前缀", mint, 1)}
-    ${card("output", "Decode 速度", fmt(d.decode), "tok/s", `活跃 ${fmt(d.active)}　·　排队 ${fmt(d.queued)}`, violet, 2)}
+    ${card("output", "Decode 速度", fmt(d.decode), "tok/s", `活跃 ${fmt(d.active)}　·　网关等候 ${fmt(d.admission?.waiting)}`, violet, 2)}
     ${card("token", "累计生成 Token", short(d.tokens), "", fmt(d.tokens) + " tokens", gold, 5)}
   </div>`;
 }
@@ -800,7 +828,33 @@ function peerTable(compact) {
   </section>`;
 }
 
+function admissionView() {
+  const a = state.admission;
+  if (!a) return '<p class="note">等待网关上报排队状态。</p>';
+  const counts = [
+    ["网关执行中", fmt(a.running) + " / " + fmt(a.limit)],
+    ["网关等候", fmt(a.waiting) + " / " + fmt(a.queueLimit)],
+    ["最长已等", fmt(a.oldest, 1) + " s"],
+    ["引擎内部排队", fmt(state.queued)],
+  ];
+  const rows = Object.entries(a.pools).map(
+    ([port, p]) =>
+      `<tr><td>${esc(port)}</td><td>${fmt(p.active)}</td><td>${fmt(p.budget)}</td>
+    <td>${fmt(p.reserved)}</td><td>${fmt(p.available)}</td><td>${p.fresh ? badge("实时", mint) : badge("保守估算", gold)}</td></tr>`
+  );
+  return `<div class="details">${counts
+    .map(([name, value]) => `<div class="card pad"><small>${name}</small><strong>${value}</strong></div>`)
+    .join("")}</div>
+    <section class="card pad tablecard" style="margin-bottom:15px">
+      <div class="wide title"><h2>动态并发</h2>${detailLink("settings", "队列设置")}</div>
+      ${table(["引擎端口", "执行中", "KV 预算", "预估占用", "可再分配", "指标"], rows)}
+      <p class="note">单位为 Token。调度预算按请求大小和 KV 余量估算，单路窗口始终为 1M。员工等候 ${fmt(a.workerWaiting)} 路。</p>
+      <p class="note">网关启动后　容量拒绝 ${fmt(a.rejected)}　排队超时 ${fmt(a.expired)}　等候中断开 ${fmt(a.cancelled)}</p>
+    </section>`;
+}
+
 function showPeers() {
+  if ($("admission")) $("admission").innerHTML = admissionView();
   const compact = page === "overview";
   const rows = state.peers
     .filter((p) => (p.ip + p.kind).includes(filter))
@@ -966,17 +1020,23 @@ function renderControls() {
     slider("员工总内存上限", "ram", draft.ram, 8, 128, 4, "GiB") +
     slider("CPU 总配额", "cpu", draft.cpu, 1, 32, 1, "逻辑核") +
     slider("员工共享并发上限", "jobs", draft.jobs, 1, 24, 1, "路") +
-    '<p class="note">仅约束接入 hfworkers.slice 的容器。员工请求同时占用网关 32 路总额度。</p></section></div>' +
-    '<div><section class="card pad"><h2>应用前检查</h2><div id="budget"></div><div class="wide" style="margin-top:18px"><button id="reset">还原草稿</button><button id="review" class="primary">' +
-    (demo ? "模拟应用" : "检查并应用") +
-    "</button></div></section>" +
+    '<p class="note">资源组仅约束接入 hfworkers.slice 的容器。员工请求同时占用网关总额度。</p></section>' +
     '<section class="card pad"><div class="wide"><h2>模型接入</h2><button class="ghost" data-nav="access">管理地址与 Key →</button></div><p>' +
     model +
     '</p><br><small>主机 Base URL</small><p style="overflow-wrap:anywhere">' +
     esc(state.access?.base || "等待网关") +
     "</p><br><small>员工 Base URL（专用网桥）</small><p>" +
     workerUrl +
-    '</p><br><p class="note">管理、推理和员工密钥分开存放。在 API 接入页设置主密钥和客户端地址。</p></section></div></div>';
+    '</p><br><p class="note">管理、推理和员工密钥分开存放。在 API 接入页设置主密钥和客户端地址。</p></section></div>' +
+    '<div><section class="card pad"><h2>应用前检查</h2><div id="budget"></div><div class="wide" style="margin-top:18px"><button id="reset">还原草稿</button><button id="review" class="primary">' +
+    (demo ? "模拟应用" : "检查并应用") +
+    "</button></div></section>" +
+    '<section class="card pad"><h2>动态并发与排队</h2>' +
+    slider("网关总并发上限", "limit", draft.limit, 1, 32, 1, "路") +
+    slider("最大等候数", "queueLimit", draft.queueLimit, 0, 128, 1, "路") +
+    slider("普通请求等待上限", "apiWait", draft.apiWait, 1, 600, 1, "秒") +
+    slider("数字员工等待上限", "workerWait", draft.workerWait, 1, 1800, 1, "秒") +
+    '<p class="note">保留 1M 窗口，按各实例 KV 余量动态放行。等候数设为 0 时，超限直接返回 429。更改后需重启网关。</p></section></div></div>';
   $("policy").value = c.policy;
   $("policy").onchange = () => {
     c.policy = $("policy").value;
@@ -985,7 +1045,7 @@ function renderControls() {
   q("input[type=range]").forEach(
     (el) =>
       (el.oninput = () => {
-        const obj = ["ram", "cpu", "jobs"].includes(el.id) ? draft : c;
+        const obj = Object.hasOwn(c, el.id) ? c : draft;
         obj[el.id] = Number(el.value);
         $(el.id + "Val").textContent = el.value + " " + el.dataset.unit;
         budget();
@@ -1005,6 +1065,7 @@ function renderControls() {
       fmt(calc.free, 1) +
       " GiB。" +
       (calc.restart ? "暂停接入，等待在途推理完成。重启引擎会清空运行缓存。" : "");
+    if (calc.gatewayRestart && !demo) $("summary").textContent += "\n等候中的请求将收到 503，请先暂停提交。";
     $("confirm").showModal();
   };
   budget();
@@ -1021,11 +1082,10 @@ function budget() {
     { cache, used, min } = memoryPlan(mode, draft);
   const free = d.host.total - used - draft.ram;
   const restart = mode !== origin || JSON.stringify(c) !== JSON.stringify(base[mode]);
-  const text = restart
-    ? "需要重启推理引擎与网关"
-    : draft.jobs !== base.jobs
-      ? "需要重启 API 网关"
-      : "仅更新 Docker 资源组";
+  const gatewayRestart =
+    restart ||
+    ["jobs", "limit", "queueLimit", "apiWait", "workerWait"].some((field) => draft[field] !== base[field]);
+  const text = restart ? "需要重启推理引擎与网关" : gatewayRestart ? "需要重启 API 网关" : "仅更新 Docker 资源组";
   const changes = [];
   if (mode !== origin) changes.push("模式　" + origin + " → " + mode);
   for (const [p, k] of Object.entries({
@@ -1035,6 +1095,10 @@ function budget() {
     ram: "员工内存 GiB",
     cpu: "CPU 配额",
     jobs: "员工并发",
+    limit: "网关总并发",
+    queueLimit: "最大等候数",
+    apiWait: "普通请求等待秒数",
+    workerWait: "员工等待秒数",
   })) {
     const before = base[mode][p] ?? base[p],
       after = c[p] ?? draft[p];
@@ -1072,7 +1136,7 @@ function budget() {
     $("budget").append(last);
   }
   $("review").disabled = !!err || !changes.length || !!changeBlocker();
-  return { text, restart, free, changes };
+  return { text, restart, gatewayRestart, free, changes };
 }
 
 async function submit() {
@@ -1253,7 +1317,9 @@ function updateAccess() {
   const changed = base !== old?.base,
     lan = changed && !base.startsWith("http://127.0.0.1:");
   const impact =
-    changed || secret ? "将排空请求并重启 API 网关，推理引擎与缓存保留。" : "只更新客户端示例地址，网关无需重启。";
+    changed || secret
+      ? "等候中的请求将收到 503。排空在途推理后重启 API 网关，推理引擎与缓存保留。"
+      : "只更新客户端示例地址，网关无需重启。";
   const changes = [];
   if (changed) changes.push("监听地址　" + base);
   if (client !== old?.client) changes.push("客户端地址　" + (client || "使用主机地址"));

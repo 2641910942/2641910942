@@ -2,7 +2,6 @@
 from contextlib import closing
 import csv
 import hmac
-import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -15,30 +14,11 @@ import time
 from urllib.parse import urlsplit
 
 import access
+from engine_metrics import metrics
 import settings as s
 from settings import GIB, PORTS, host
 
 HTML = Path(__file__).parent / "dashboard/index.html"
-FIELDS = ("prefill_tokens_total", "generated_tokens_total", "total_kv_tokens", "free_kv_tokens",
-          "host_cache_memory_bytes", "cache_hits_total", "cache_lookups_total",
-          "requests_completed_total", "requests_failed_total", "requests_cancelled_total",
-          "active_requests", "pending_requests", "cache_reused_tokens_total")
-
-
-def metrics(port):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
-    try:
-        conn.request("GET", "/metrics")
-        res = conn.getresponse()
-        return parse(res.read().decode()) if res.status == 200 else {}
-    except (OSError, http.client.HTTPException, UnicodeError):
-        return {}
-    finally:
-        conn.close()
-
-
-def parse(text):
-    return {k: int(v) for k, v in re.findall(r"^flare_(\w+)\s+(\d+)$", text, re.M) if k in FIELDS}
 
 
 def gpus():
@@ -113,7 +93,7 @@ class Collector:
         mode = live.get("mode")
         data = {p: metrics(p) for p in PORTS.get(mode, ())}
         row = aggregate(data, self.previous, now)
-        row.update(mode=mode, tcp=live.get("tcp"), workers=live.get("workers"), inflight=live.get("active"),
+        row.update(mode=mode, admission=live.get("admission"), tcp=live.get("tcp"), workers=live.get("workers"), inflight=live.get("active"),
                    engines=[dict(port=p, ok="generated_tokens_total" in m, metrics=m) for p, m in data.items()])
         row["online"] = bool(data) and all(e["ok"] for e in row["engines"])
         with closing(sqlite3.connect(self.db)) as cx, cx:

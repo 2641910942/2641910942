@@ -13,7 +13,7 @@
 | 高 | upstream/deploy/export-*.sh 末尾，engine/ignition/cli/serve.py | 从固定绝对路径猜 cache entry，解析失败可退出 0。本站使用引擎明确的 Exported cache entry 输出，检查数量、目录、产物大小，成功后写版本、参数、时间、长度与 SHA-256。启动检查记录和时间大小，完整哈希在验收和维护窗口复查。 |
 | 高 | upstream/deploy/start-hyperflare-4x2.sh，hyperflare_86kd/ram_offload.py | GPU 命令失败可被当作 0，双模式默认锁不一致，生成参数默认绕过平台性能检查。本站使用同一维护锁、拒绝异常读数和忙卡、按 PCI 地址和节点组卡、保留医生检查。锁不约束其他账户启动的作业，需专用主机。 |
 | 高 | engine/pyproject.toml 的 tool.uv.sources | 直接 editable 解析会跟踪 FlashInfer main，与本地源码冲突，已实测到 uv 报 conflicting URLs。本站独立锁定 prepare 依赖和本地源码，再单独以 --no-sources --no-deps 安装 Ignition。Rust 使用引擎的 Cargo.lock。 |
-| 中 | upstream/deploy/tf500_dual_proxy.py 中的 _over、acquire | max_inflight 负责分流，当所有后端繁忙时不构成硬上限。本站在网关加 32 个全局许可，超额返回 429。会话倾斜时单实例仍可排队。 |
+| 中 | upstream/deploy/tf500_dual_proxy.py 中的 _over、acquire | max_inflight 负责分流，当所有后端繁忙时不构成硬上限。网关在健康实例中先筛选仍有请求额度和 KV 预算的端口，再按前缀亲和路由。默认全局最多 32 路，有界等候，超过容量或超时返回 429。 |
 | 中 | upstream/hyperflare_86kd/recipe_tp8.py 中的 _extend_rank_table，TP8 weights 补丁 | 8 路成本表复用其他 rank 的估计，288→320 改动涉及权重、尺度和 scratch，不能仅凭填零证明所有输出相同。实机记录峰值显存和每卡 KV，使用同一权重对照验证工具、视觉、长文、采样和参考答案。 |
 | 中 | upstream/bench/run_matrix_hf4x2.py 和 run_matrix_tp8.py | 两阶段使用相同输入，先预填再测热缓存解码。4+4 基准可直连实例，TP8 可经网关。部署决策使用同一网关同一请求集。 |
 
@@ -60,6 +60,16 @@
 
 上架后在维护窗口验证长请求排空和断电恢复。进程突然中断时可能留下维护标记，按[恢复步骤](dashboard/README.md#改参数和恢复)核对现场后再处理。
 
+## 动态并发的估算边界
+
+[调度器](admission.py)使用固定窗口 1,048,576。预估每次请求的 KV 占用时按 JSON 字节数加上消息开销和输出预算，最高按一个完整窗口计。输出取两个 max token 字段中较大的正整数，缺省计 8192。原请求原样转发。此估算用于放行，不能作为分词计量、账单或对上下文合法性的判断。中文转义、工具、图片、大输出和前缀复用均会造成偏差。
+
+每个端口独立取 GPU KV 总量的 80%，TP8 另设 24 个完整窗口上限，双 TP4 每端口最多 8 个。扣除该端口已放行请求的预算。再以空闲页和可能回收的缓存页之和为约束，最多计入总容量，保留总量的 10%，扣除采样开始后新放行的请求。两种算法取较小的可用量。缓存页是否能及时回收取决于引擎。没有有效指标或上次采样已超过 6 秒时，预算降至 TP8 最多 16 个窗口、TP4 每端口最多 4 个，仍受最近已知总量的 80% 限制。以上是保守的初始策略，无法保证实机不发生抢占或 OOM。1 TiB 主机前缀缓存不计入 GPU 活跃 KV。
+
+[回归测试](tests/test_admission.py)覆盖独立端口预算、长短请求混合、排队优先级、断开、维护、超时和 SSE 透传。上架后还需以真实长短文本回放校准估值，检查排队时间、首字 p95、缓存回收、可用显存、错误率和重试次数。受控回放中若长任务一直等不到足够余量，先降低总并发再复测。
+
+在云端用回环地址、模拟推理后端和合成 KV 指标，让 64 个请求同时在途。短请求两个模式都达到 32 个执行、32 个等候。每个请求按 1M 预留时，TP8 为 24 个执行、40 个等候，双 TP4 为 16 个执行、48 个等候。四组均收到 64 份完整 SSE。另以临时证书和 Nginx 1.26.3 验证短请求的 64 路 HTTPS 转发。此处的 1M 由输出预算触发，未发送百万 Token 文本，不能据此推算推理速度。
+
 ## 可重复检查和边界
 
 ```bash
@@ -73,6 +83,6 @@ sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B prepare.py validate tp4
 sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B prepare.py validate tp8
 ```
 
-云端已检查两套源码补丁可应用与重复验证、真实 Ignition 配方参数解析、uv 锁文件解析与安装预演、ShellCheck、systemd 用户模式静态检查、上游单测和本站离线测试。切换测试模拟 systemctl、runuser 和探针；网关测试使用本地 HTTP 模拟推理后端。云端是无目标 GPU 的 Debian 环境，未执行 Ubuntu 系统服务启动、完整 CUDA/Rust 构建、真实 1214 下载、模型导出、HTTPS、真实推理或吞吐复测。系统级 systemd 验证需要真机管理员权限。上架后按手册逐项验证。
+云端已检查两套源码补丁可应用与重复验证、真实 Ignition 配方参数解析、uv 锁文件解析与安装预演、ShellCheck、systemd 用户模式静态检查、上游单测和本站离线测试。切换测试模拟 systemctl、runuser 和探针；网关测试使用本地 HTTP 模拟推理后端。云端是无目标 GPU 的 Debian 环境，未执行 Ubuntu 系统服务启动、完整 CUDA/Rust 构建、真实 1214 下载、模型导出、生产 HTTPS、真实推理或吞吐复测。系统级 systemd 验证需要真机管理员权限。上架后按手册逐项验证。
 
 可选浏览器回归测试在装有 Python Playwright 和 Chromium 的开发机执行 `python3 -B tests/ui_check.py`。测试覆盖浅色桌面与手机、根目录免密预览、模拟切换、预算拦截、CSV、IP 搜索、真机登录分支和提交配置到临时目录。不会操作生产服务。Docker 测试检查 Compose 解析，并用模拟后端运行探针代码。实际网桥、cgroup 限制和 GPU 采集仍需真机验收。

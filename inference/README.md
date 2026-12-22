@@ -10,6 +10,7 @@
 | 审查或改代码 | [离线检查](#离线检查)和[代码入口](#代码入口) | 两套配方和回归测试通过，说明未覆盖的真机行为 |
 | 新机部署 | [真机只读检查](#真机只读检查) → [上架手册](RUNBOOK.md) 第 1–5 节 | 权重与核心通过校验，正确鉴权和 SSE 均通过 |
 | 已有服务的调参、改地址或换 Key | [看板与 API 手册](dashboard/README.md) | 核对操作结果、当前入口和一次实际客户端请求 |
+| 接入 Harness 或 Agent | [动态并发与排队](dashboard/README.md#动态并发与排队) | 保留 1M 上下文，核对读超时、429 重试和工具去重 |
 | 选择 TP8 或双 TP4 | [基准与验收](RUNBOOK.md#6-用同一台机器选模式) | 同机同负载测冷暖、并发、p95 和稳定性，保留脱敏结果 |
 | 失败恢复 | [维护与恢复](#维护与恢复) | 旧配置可读，原模式和鉴权探测恢复，确认没有残留维护任务 |
 
@@ -88,6 +89,7 @@ sudo -u hf-api python3 -B probe.py tp8
 | 固定源码、权重和导出 | [sources.py](sources.py)、[prepare.py](prepare.py)、[权重说明](weights/README.md) |
 | 硬件检查、内存预算和运行 | [runtime.py](runtime.py)、[settings.py](settings.py)、[ops/control.sh](ops/control.sh) |
 | 接入地址、鉴权与流式探测 | [access.py](access.py)、[gateway.py](gateway.py)、[probe.py](probe.py) |
+| 动态放行和排队 | [admission.py](admission.py)、[引擎指标](engine_metrics.py)、[队列测试](tests/test_admission.py) |
 | 指标、交互与主机控制 | [traffic.py](traffic.py)、[panel.py](panel.py)、[dashboard/index.html](dashboard/index.html)、[apply_settings.py](apply_settings.py) |
 | 服务和容器 | [ops](ops)、[workers](workers)、[回归测试](tests) |
 
@@ -99,7 +101,7 @@ sudo -u hf-api python3 -B probe.py tp8
 |---|---|---|
 | 实例和端口 | 1 × 8 卡，30000 | 2 × 4 卡，30001、30002 |
 | CPU 和内存 | 两节点交错分配 | 每实例绑本地四卡和内存 |
-| 最大活跃并发 | 32 | 16 + 16 |
+| 最大活跃并发（KV 不足时动态降低） | 32 | 16 + 16 |
 | 主机前缀缓存 | 1024 GiB，共享 | 384 GiB × 2，分离 |
 | 扣除 32 GiB 员工后的名义余量 | 243.2 GiB | 302.4 GiB |
 | 每卡预留 | 4.5 GiB | 2 GiB |

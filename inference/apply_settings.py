@@ -108,7 +108,8 @@ def start(mode, full=True):
     for _ in range(30):
         live = s.live_gateway()
         if (live.get("since", 0) >= started and live.get("mode") == mode
-                and live.get("access") == identity and live.get("jobs") == cfg["jobs"]):
+                and live.get("access") == identity and live.get("jobs") == cfg["jobs"]
+                and all((live.get("admission") or {}).get(k) == cfg[k] for k in s.QUEUE_DEFAULTS)):
             break
         time.sleep(1)
     else:
@@ -216,7 +217,7 @@ def apply(req):
     if cfg["ram"] < old["ram"] and (mem["workers"] is None or mem["workers"] + 2 > cfg["ram"]):
         raise ValueError("请先确认容器实际用量，降额后需留出 2 GiB")
     full = source != target or cfg[target] != old[target]
-    restart = full or cfg["jobs"] != old["jobs"]
+    restart = full or any(cfg[k] != old[k] for k in ("jobs", *s.QUEUE_DEFAULTS))
     limits = cfg["ram"] != old["ram"] or cfg["cpu"] != old["cpu"]
     if limits and not Path("/etc/systemd/system/hfworkers.slice").is_file():
         raise ValueError("请先安装数字员工资源组")
@@ -230,7 +231,7 @@ def apply(req):
     if full:
         checks.append("引擎启动参数")
     if restart:
-        checks.append("网关并发和 SSE")
+        checks.append("网关并发、排队配置和 SSE")
     if limits:
         checks.append("员工资源组实际配额")
     result("running", "正在检查配置与服务")
