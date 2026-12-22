@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-mode="demo">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>HyperFlare · 推理控制台</title>
 <style>
@@ -119,7 +119,9 @@ dialog p{margin:18px 0;line-height:1.8;color:#bbcadc;white-space:pre-line}
 @media(max-width:580px){main{padding:14px 11px}.side{display:block}.side .logo{padding:0 4px 12px}.side nav{display:inline-flex}.side nav button{font-size:12px;gap:4px;padding:6px}.side nav svg,.count{display:none}.side{white-space:nowrap}.stats,.cols,.halves,.details{gap:9px;margin-bottom:10px}.stat strong{font-size:22px;letter-spacing:-.5px}.stat .num small{font-size:11px;margin-left:4px}.stat{min-height:125px;padding:12px 10px 0}.stat .label{font-size:12px}.stat .spark{height:25px}.actions button{font-size:12px;padding:7px 11px}.pad{padding:13px}.legend{gap:9px;font-size:11px}.legend b{font-size:11px}.plot{height:180px}.tabs button{padding:4px 7px}.title h2{font-size:14px}.wide{row-gap:10px}.side .logo{font-size:19px}header{margin-bottom:13px}header .sub{font-size:11px}.stat .num{white-space:nowrap}.sub .badge{font-size:10px}}
 </style></head>
 <body>
-<div id="login" hidden class="card"><div class="logo"></div><h1>推理控制台</h1><p class="sub">使用独立管理密钥登录</p><form id="signin"><input id="password" type="password" placeholder="管理密钥" required autocomplete="off"><button class="primary">登录</button></form><p id="authErr" class="note"></p></div>
+<div id="login" hidden class="card"><div class="logo"></div><h1>推理控制台</h1><p class="sub">使用独立管理密钥登录</p><form id="signin"><input id="password" type="password" placeholder="管理密钥" required autocomplete="off"><button class="primary">登录</button></form><p id="authErr" class="note"></p>
+<button id="tryDemo">免密体验模拟看板 →</button>
+<p class="note" style="margin-top:14px">真机管理员可在服务器读取 /srv/hf/secrets/panel.key。请勿输入模型 API 密钥。</p></div>
 <div id="app" hidden>
 <aside class="side"><div class="logo"></div><div class="eyebrow">运行监控</div><nav id="nav"></nav>
 <hr><div class="eyebrow">配置管理</div><nav id="manage"></nav><div id="host"></div></aside>
@@ -133,7 +135,7 @@ dialog p{margin:18px 0;line-height:1.8;color:#bbcadc;white-space:pre-line}
 <script>
 "use strict";
 const $=id=>document.getElementById(id), q=s=>document.querySelectorAll(s);
-const demo=location.protocol==="file:" || location.pathname.endsWith("/index.html");
+const demo=document.documentElement.dataset.mode==="demo";
 const model="DeepSeek-V4.1-Flash-1214";
 const paths={
 overview:"M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
@@ -174,15 +176,18 @@ function simulated(){
 }
 function init(){
  Object.keys(tabs).forEach(k=>$(k=="settings"?"manage":"nav").insertAdjacentHTML("beforeend",'<button data-nav="'+k+'">'+icon(k,18)+tabs[k]+(k==="users"?'<span id="count" class="count"></span>':'')+'</button>'));
+ if(demo && location.pathname==="/demo")$("manage").insertAdjacentHTML("beforeend",'<button id="backLogin">返回真机登录</button>');
  if(!demo)$("manage").insertAdjacentHTML("beforeend",'<button id="logout">'+icon("exit",18)+'退出登录</button>');
  $("refresh").innerHTML=icon("refresh");$("refresh").onclick=()=>load(true);
  $("pause").onclick=()=>{paused=!paused;paintHeader();if(!paused)load()};
  $("action").onclick=()=>go(page=="settings"?"overview":"settings");
+ $("tryDemo").onclick=()=>location.assign("/demo");
  $("signin").onsubmit=e=>{e.preventDefault();key=$("password").value.trim();$("password").value="";load(true)};
  $("cancel").onclick=()=>$("confirm").close();$("apply").onclick=submit;
  document.addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;const d=b.dataset;
  if(d.nav)go(d.nav);if(d.span){span=Number(d.span);load(true)}
  if(d.mode){mode=d.mode;renderControls()}
+ if(b.id=="backLogin")location.assign("/");
  if(b.id=="logout")location.reload();
  });
  if(demo)load();else $("login").hidden=false;
