@@ -9,12 +9,13 @@ import statistics
 import threading
 import time
 
+import access
 from gateway import read_key
 from runtime import MODEL, PORTS, require
 
 
-def get(port, path, key=None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+def get(port, path, key=None, host="127.0.0.1"):
+    conn = http.client.HTTPConnection(host, port, timeout=5)
     try:
         conn.request("GET", path, headers={"Authorization": "Bearer " + key} if key else {})
         r = conn.getresponse()
@@ -23,19 +24,19 @@ def get(port, path, key=None):
         conn.close()
 
 
-def ready(ports, key, api=8000):
+def ready(ports, key, api=8000, host="127.0.0.1"):
     for port in ports:
         require(get(port, "/health")[0] == 200, f"unhealthy backend {port}")
         status, body = get(port, "/v1/models")
         require(status == 200 and json.loads(body)["data"][0]["id"] == MODEL, f"wrong model on {port}")
-    require(get(api, "/v1/models")[0] == 401, "API permits unauthenticated requests")
-    require(get(api, "/v1/models", "invalid")[0] == 401, "API accepts wrong key")
-    status, body = get(api, "/v1/models", key)
+    require(get(api, "/v1/models", host=host)[0] == 401, "API permits unauthenticated requests")
+    require(get(api, "/v1/models", "invalid", host)[0] == 401, "API accepts wrong key")
+    status, body = get(api, "/v1/models", key, host)
     require(status == 200 and [x["id"] for x in json.loads(body)["data"]] == [MODEL], "wrong API model")
 
 
-def chat(prompt, key, n=128, port=8000, barrier=None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1800)
+def chat(prompt, key, n=128, port=8000, barrier=None, host="127.0.0.1"):
+    conn = http.client.HTTPConnection(host, port, timeout=1800)
     body = json.dumps(dict(model=MODEL, stream=True, max_tokens=n, stream_options={"include_usage": True},
                            messages=[dict(role="user", content=prompt)]), ensure_ascii=False).encode()
     headers = {"Content-Type": "application/json"}
@@ -80,10 +81,11 @@ def chat(prompt, key, n=128, port=8000, barrier=None):
 
 
 def smoke(mode, key, wait, backends_only=False):
+    host, port_api = access.check_local(access.load()["base"])
     deadline = time.monotonic() + wait
     while True:
         try:
-            ready(PORTS[mode], key)
+            ready(PORTS[mode], key, port_api, host)
             break
         except (OSError, http.client.HTTPException, ValueError, IndexError, KeyError):
             if time.monotonic() >= deadline:
@@ -93,14 +95,15 @@ def smoke(mode, key, wait, backends_only=False):
     for port in PORTS[mode]:
         chat(prompt, None, port=port)
     if not backends_only:
-        print("Authenticated SSE OK", mode, chat(prompt, key))
+        print("Authenticated SSE OK", mode, chat(prompt, key, port=port_api, host=host))
 
 
 def batch(mode, key, concurrency, corpus, run_id, phase):
+    host, port_api = access.check_local(access.load()["base"])
     barrier = threading.Barrier(concurrency)
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         jobs = [pool.submit(chat, f"Work item {run_id}-{i}.\n{corpus}\nSummarize in 80 words.",
-                            key, 256, 8000, barrier) for i in range(concurrency)]
+                            key, 256, port_api, barrier, host) for i in range(concurrency)]
         rows = [job.result() for job in jobs]
     require(all(r["generated"] and r["prompt_tokens"] for r in rows), "missing usage in stream")
     t = sorted(r["ttft_s"] for r in rows)
@@ -122,7 +125,8 @@ if __name__ == "__main__":
     args = ap.parse_args()
     key = read_key()
     if args.corpus:
-        ready(PORTS[args.mode], key)
+        host, port_api = access.check_local(access.load()["base"])
+        ready(PORTS[args.mode], key, port_api, host)
         corpus = args.corpus.read_text()
         for phase in ("first", "repeat"):
             batch(args.mode, key, args.concurrency, corpus, args.run_id, phase)

@@ -118,6 +118,35 @@ dialog p{margin:18px 0;line-height:1.8;color:#3b4e63;white-space:pre-line}
 @media(max-width:1260px){.side{width:170px;padding:22px 10px}.logo{font-size:18px;gap:6px}.logo svg{width:29px}main{margin-left:170px;padding:20px 18px}.stat{padding:14px 13px 0}.pad{padding:15px}.stats,.cols,.halves{gap:12px}.wide{flex-wrap:wrap}.stat strong{font-size:25px}#stamp{display:none}.halves{grid-template-columns:1fr}.stat small{font-size:11px}}
 @media(max-width:980px){.side{position:static;width:100%;padding:15px 15px 10px;flex-direction:row;gap:12px;align-items:center;overflow:auto}.side .logo{margin:0 12px 0 0;padding:0}.side hr,.side .eyebrow,#host{display:none}nav{display:flex}nav button{padding:8px;font-size:13px;gap:6px}main{margin:0}.cols,.halves{grid-template-columns:1fr}.stats,.details{grid-template-columns:1fr 1fr}.stat strong{font-size:28px}.stat .spark{height:28px}.stat{min-height:132px}.cache{gap:22px}}
 @media(max-width:580px){main{padding:14px 11px}.side{display:block}.side .logo{padding:0 4px 12px}.side nav{display:inline-flex}.side nav button{font-size:12px;gap:4px;padding:6px}.side nav svg,.count{display:none}.side{white-space:nowrap}.stats,.cols,.halves,.details{gap:9px;margin-bottom:10px}.stat strong{font-size:22px;letter-spacing:-.5px}.stat .num small{font-size:11px;margin-left:4px}.stat{min-height:125px;padding:12px 10px 0}.stat .label{font-size:12px}.stat .spark{height:25px}.actions button{font-size:12px;padding:7px 11px}.pad{padding:13px}.legend{gap:9px;font-size:11px}.legend b{font-size:11px}.plot{height:180px}.tabs button{padding:4px 7px}.title h2{font-size:14px}.wide{row-gap:10px}.side .logo{font-size:19px}header{margin-bottom:13px}header .sub{font-size:11px}.stat .num{white-space:nowrap}.sub .badge{font-size:10px}}
+.access{align-items:start;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}
+.access .pad{padding:22px 24px}
+.access label,.fieldname{display:block;font-weight:500;color:#354860;font-size:13px;margin:19px 0 7px}
+.access label span{font-weight:400;color:var(--muted);margin-left:6px;font-size:12px}
+.access input:not([type=checkbox]){font:13px/1.6 ui-monospace,Consolas,monospace;width:100%;height:41px}
+.access input[type=checkbox]{accent-color:var(--mint);vertical-align:middle;margin:0 6px 2px 0}
+.access .flex input{flex:1;min-width:0}
+.access .note{margin-top:8px;overflow-wrap:anywhere}
+.access hr{border:0;border-top:1px solid var(--edge);margin:22px 0 18px}
+.access h2,.access .title{margin:0}
+.access .keyrow{background:#f5f8fc;border:1px solid #e8edf4;padding:13px 15px;border-radius:9px;margin-top:17px}
+.access .keyrow p{font-size:13px}
+.access .keyrow small{display:block;margin-top:4px}
+.access .pair{margin:18px 0 4px}
+.access .copyline{display:flex;align-items:center;justify-content:space-between;gap:4px;font:13px/1.65 ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.access button.ghost{color:var(--mint);padding:4px 7px;gap:4px}
+.access small{display:block;margin-bottom:4px}
+.access .snippet{padding:15px;border-radius:9px;font:13px/1.75 ui-monospace,Consolas,monospace;color:#1e4156;white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f7fb;margin:15px 0 12px}
+.access .warn{color:#934207}
+.access .divider{margin-top:16px}
+.access .wide{flex-wrap:wrap}
+.access .check{font-size:12px;margin-top:10px}
+.access .checks{padding:11px 14px;background:#f2f9f8;border-radius:8px;color:#2b635c;line-height:1.8;font-size:12px;margin-bottom:17px}
+.access .checks.warn{background:#fff6e9;color:#924100}
+#alert[data-kind=ok]{background:#ebf9f4;color:#076b5a;border-color:#c3e6dc}
+#alert[data-kind=failed]{background:#fff2f3;color:#ae2b44;border-color:#f5cede}
+@media(max-width:1260px){.access .pad{padding:18px}.access{grid-template-columns:1fr 1fr}}
+@media(max-width:950px){.access{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:580px){.access .pad{padding:15px}.access .flex{gap:5px}.access .flex button{padding:8px 10px}.access .snippet{font-size:12px}.access h2{font-size:14px}.side nav{display:flex;flex-wrap:wrap}.side{overflow:visible}.side nav button{width:auto}.access .keyrow{padding:10px}}
 </style></head>
 <body>
 <div id="login" hidden class="card"><div class="logo"></div><h1>推理控制台</h1><p class="sub">使用独立管理密钥登录</p><form id="signin"><input id="password" type="password" placeholder="管理密钥" required autocomplete="off"><button class="primary">登录</button></form><p id="authErr" class="note"></p>
@@ -139,6 +168,8 @@ const $=id=>document.getElementById(id), q=s=>document.querySelectorAll(s);
 const demo=document.documentElement.dataset.mode==="demo";
 const model="DeepSeek-V4.1-Flash-1214";
 const paths={
+access:"M14 14a6 6 0 1 0-4-4L3 17v4h4v-3h3v-2zM17 7h.01",
+copy:"M8 8h12v13H8zM4 16H3V3h12v1",
 overview:"M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
 trend:"M3 3v18h18M6 15l4-5 4 3 6-8",
 users:"M15 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0M17 4a4 4 0 0 1 0 7.5M21 21v-2a4 4 0 0 0-3-3.8",
@@ -151,7 +182,7 @@ download:"M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",exit:"M15 5V3H4v18h11v-2M10 12h11m
 };
 function icon(name,size=17){return '<svg width="'+size+'" height="'+size+'" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none" aria-hidden="true"><path d="'+paths[name]+'"/></svg>'}
 q(".logo").forEach(n=>n.innerHTML='<svg width="34" height="34" viewBox="0 0 36 36"><path fill="#009f89" d="M5 4h9L5 20H0zM21 4h10L15 32H5z"/><path fill="#005d55" d="M31 15h5l-8 17H18z"/></svg>HyperFlare');
-const tabs={overview:"推理总览",trend:"吞吐趋势",users:"连接明细",gpu:"GPU 监控",settings:"模型参数"};
+const tabs={overview:"推理总览",trend:"吞吐趋势",users:"连接明细",gpu:"GPU 监控",settings:"模型参数",access:"API 接入"};
 const [mint,blue,violet,gold]=["mint","blue","violet","gold"].map(name=>getComputedStyle(document.documentElement).getPropertyValue("--"+name).trim());
 const fmt=(v,d=0)=>v==null?"—":Number(v).toLocaleString("en-US",{maximumFractionDigits:d,minimumFractionDigits:d});
 const short=v=>v==null?"—":v>=1e6?fmt(v/1e6,2)+"M":v>=1e3?fmt(v/1e3,1)+"K":fmt(v);
@@ -164,6 +195,7 @@ const clone=v=>JSON.parse(JSON.stringify(v));
 let page="overview",span=300,state,paused=false,key="",loading=false,filter="",draft,mode,base,origin,localJob=null;
 const defaults={tp8:{cache:1024,reserve:4.5,policy:"balanced"},tp4:{cache:384,reserve:2,policy:"balanced"},ram:32,cpu:16,jobs:8};
 let config=clone(defaults),simMode="tp8",tick=0,simTokens=128463092,simStart=Date.now()/1000;
+let simAccess={base:"http://127.0.0.1:8000/v1",client:"",keyId:"29ea8cf41d70"};
 function simulated(){
  const now=Math.floor(Date.now()/1000),c=config[simMode],n=simMode=="tp8"?1:2;
  const curve=(x,offset=0)=>Math.sin(x*.26+offset)*.22+Math.sin(x*.63+offset)*.18+Math.sin(x*1.29+offset)*.08+Math.sin(6*x+offset)*.14;
@@ -173,10 +205,10 @@ function simulated(){
  const sum=f=>peers.reduce((a,p)=>a+p[f],0);
  const gpus=Array.from({length:8},(_,i)=>({index:i,name:"RTX PRO 6000D",util:Math.round(87+18*curve(i*2+tick)),temp:60+(i*3+tick)%11,used:70328+((i*1520+tick*175)%8200),total:86016,power:316+((i*71+tick*3)%94)}));
  const kv=n==1?34200000:21280000;
- return {history,time:now,mode:simMode,config,online:true,job:localJob||{},peers,gpus,tcp:sum("tcp"),workers:Math.min(3,config.jobs),inflight:sum("active"),active:sum("active"),queued:0,prefill:last[1],decode:last[2],tokens:simTokens,hit:last[4],kv,kvFree:kv*.328,retained:kv*.51,reused:286142202,ramUsed:c.cache*n*.624,complete:42818+tick,failed:6,cancelled:11,since:simStart-10943,engines:Array.from({length:n},(_,i)=>({port:n==1?30000:30001+i,ok:true,metrics:{active_requests:Math.ceil(sum("active")/n),total_kv_tokens:kv/n,generated_tokens_total:Math.floor(simTokens/n)}})),host:{total:1536,free:1536-(n==1?236.8:433.6)-c.cache*n-config.ram*.42,swap:0,workers:config.ram*.42}};
+ return {access:simAccess,history,time:now,mode:simMode,config,online:true,job:localJob||{},peers,gpus,tcp:sum("tcp"),workers:Math.min(3,config.jobs),inflight:sum("active"),active:sum("active"),queued:0,prefill:last[1],decode:last[2],tokens:simTokens,hit:last[4],kv,kvFree:kv*.328,retained:kv*.51,reused:286142202,ramUsed:c.cache*n*.624,complete:42818+tick,failed:6,cancelled:11,since:simStart-10943,engines:Array.from({length:n},(_,i)=>({port:n==1?30000:30001+i,ok:true,metrics:{active_requests:Math.ceil(sum("active")/n),total_kv_tokens:kv/n,generated_tokens_total:Math.floor(simTokens/n)}})),host:{total:1536,free:1536-(n==1?236.8:433.6)-c.cache*n-config.ram*.42,swap:0,workers:config.ram*.42}};
 }
 function init(){
- Object.keys(tabs).forEach(k=>$(k=="settings"?"manage":"nav").insertAdjacentHTML("beforeend",'<button data-nav="'+k+'">'+icon(k,18)+tabs[k]+(k==="users"?'<span id="count" class="count"></span>':'')+'</button>'));
+ Object.keys(tabs).forEach(k=>$(k=="settings"||k=="access"?"manage":"nav").insertAdjacentHTML("beforeend",'<button data-nav="'+k+'">'+icon(k,18)+tabs[k]+(k==="users"?'<span id="count" class="count"></span>':'')+'</button>'));
  if(demo && location.pathname==="/demo")$("manage").insertAdjacentHTML("beforeend",'<button id="backLogin">返回真机登录</button>');
  if(!demo)$("manage").insertAdjacentHTML("beforeend",'<button id="logout">'+icon("exit",18)+'退出登录</button>');
  $("refresh").innerHTML=icon("refresh");$("refresh").onclick=()=>load(true);
@@ -184,7 +216,7 @@ function init(){
  $("action").onclick=()=>go(page=="settings"?"overview":"settings");
  $("tryDemo").onclick=()=>location.assign("/demo");
  $("signin").onsubmit=e=>{e.preventDefault();key=$("password").value.trim();$("password").value="";load(true)};
- $("cancel").onclick=()=>$("confirm").close();$("apply").onclick=submit;
+ $("cancel").onclick=()=>$("confirm").close();$("apply").onclick=()=>page==="access"?sendAccess("access"):submit();
  document.addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;const d=b.dataset;
  if(d.nav)go(d.nav);if(d.span){span=Number(d.span);load(true)}
  if(d.mode){mode=d.mode;renderControls()}
@@ -200,7 +232,7 @@ function go(k){
  if(k=="settings"){base=clone(state.config);draft=clone(base);mode=origin=state.mode||"tp8"}
  render(true);
 }
-function alertText(msg){$("alert").hidden=!msg;$("alert").textContent=msg||""}
+function alertText(msg,kind=""){ $("alert").dataset.kind=kind;$("alert").hidden=!msg;$("alert").textContent=msg||""}
 async function request(path,options={}){
  const r=await fetch(path,{...options,headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},cache:"no-store"});
  if(r.status===401){key="";$("login").hidden=false;$("app").hidden=true;throw Error("管理密钥无效")}
@@ -234,7 +266,16 @@ function paintHeader(){
 function render(first){
  paintHeader();
  const d=state,j=d.job;
- alertText(d.pending||j.status=="running"?(j.status=="running"?j.message:"已提交，等待应用…"):j.status==="failed"||j.time>d.time-45?j.message:d.stale?"采样数据已过期":!d.online?"等待网关或引擎指标，缺失数据用 — 显示。":"");
+ if(j.status==="running")alertText("应用中 · "+j.message);
+ else if(d.pending)alertText(d.pendingAge>60?"请求已超时，尚未确认生效，请检查 hf-tune.path 和 hf-tune.service":"已提交，等待主机应用…");
+ else if(j.status==="failed")alertText(j.message,"failed");
+ else if(d.stale||!d.online)alertText("等待网关或引擎指标，缺失数据用 — 显示。");
+ else alertText(j.time>d.time-45?j.message:"",j.status);
+ if(page==="access"){
+  if(first||!$("accessPage")||(!d.pending&&d.access&&(!initialAccess||awaitingAccess))){awaitingAccess=false;renderAccess()}
+  else updateAccess();
+  return
+ }
  if(page=="settings"){if(first||!$("cfg"))renderControls();else budget();return}
  if(page=="users"&&!first&&$("peers")){showPeers();return}
  let html="";
@@ -343,7 +384,7 @@ function renderControls(){
  slider("员工总内存上限","ram",draft.ram,8,128,4,"GiB")+slider("CPU 总配额","cpu",draft.cpu,1,32,1,"逻辑核")+slider("员工共享并发上限","jobs",draft.jobs,1,24,1,"路")+
  '<p class="note">仅约束接入 hfworkers.slice 的容器。员工请求同时占用网关 32 路总额度。</p></section></div>'+
  '<div><section class="card pad"><h2>应用前检查</h2><div id="budget"></div><div class="wide" style="margin-top:18px"><button id="reset">还原草稿</button><button id="review" class="primary">'+(demo?"模拟应用":"检查并应用")+'</button></div></section>'+
- '<section class="card pad"><h2>模型接入</h2><p>DeepSeek-V4.1-Flash-1214</p><br><small>主机 Base URL</small><p>http://127.0.0.1:8000/v1</p><br><small>员工 Base URL（专用网桥）</small><p>http://hf-api:18000/v1</p><br><p class="note">管理、推理和员工密钥分开存放。此页面不展示密钥。</p></section></div></div>';
+ '<section class="card pad"><div class="wide"><h2>模型接入</h2><button class="ghost" data-nav="access">管理地址与 Key →</button></div><p>DeepSeek-V4.1-Flash-1214</p><br><small>主机 Base URL</small><p style="overflow-wrap:anywhere">'+esc(state.access?.base||"等待网关")+'</p><br><small>员工 Base URL（专用网桥）</small><p>http://hf-api:18000/v1</p><br><p class="note">管理、推理和员工密钥分开存放。在 API 接入页设置主密钥和客户端地址。</p></section></div></div>';
  $("policy").value=c.policy;$("policy").onchange=()=>{c.policy=$("policy").value;budget()};
  q("input[type=range]").forEach(el=>el.oninput=()=>{const obj=["ram","cpu","jobs"].includes(el.id)?draft:c;obj[el.id]=Number(el.value);$(el.id+"Val").textContent=el.value+" "+el.dataset.unit;budget()});
  $("reset").onclick=()=>go("settings");
@@ -368,6 +409,10 @@ function budget(){
  const line=(k,v)=>'<div class="pair line"><span>'+k+'</span><b>'+v+'</b></div>';
  $("budget").innerHTML=line("物理内存",fmt(d.host.total,1)+" GiB")+line("缓存合计",fmt(c.cache*n)+" GiB")+line("推理预算（含缓存）",fmt(used,1)+" GiB")+line("员工上限",draft.ram+" GiB")+line("最低保留",min+" GiB")+line("预计剩余",'<span style="color:'+(err?gold:mint)+';font-size:20px">'+fmt(free,1)+" GiB</span>")+meter((used+draft.ram)/d.host.total*100,err?gold:mint)+
  '<p class="note" style="margin-top:15px">'+(err||(!changes.length?"当前配置未修改":text))+'</p><p class="note">'+(demo?"模拟环境，刷新页面即复原。":"真机另行检查 NUMA 余量。应用前请暂停提交任务。")+'</p>';
+ if(d.job.time&&!d.pending){
+  const last=document.createElement("p");last.className="note";last.textContent="最近操作 · "+clock(d.job.time)+"　"+d.job.message;
+  $("budget").append(last)
+ }
  $("review").disabled=!!err||!changes.length||!!d.pending||d.job.status==="running"||d.stale||!d.online;
  return {text,restart,free,changes}
 }
@@ -377,9 +422,139 @@ async function submit(){
  try{
   if(demo){config=p.config;simMode=mode;localJob={time:Date.now()/1000,status:"ok",message:"已模拟应用，未修改真机"}}
   else await request("/api/apply",{method:"POST",body:JSON.stringify(p)});
-  await load(true);go("overview")
+  paused=false;await load(true);go("overview")
  }catch(e){alertText(e.message);budget()}
 }
+let initialAccess,accessMode,codeTab="python",posting=false,awaitingAccess=false;
+function renderAccess(){
+ initialAccess=state.access?clone(state.access):null;accessMode=state.mode;
+ $("content").innerHTML=`<div class="halves access" id="accessPage">
+  <section class="card pad">
+   <div class="wide title"><h2>网关设置</h2>${badge("OpenAI 兼容",blue)}</div>
+   <label for="baseUrl">主机监听地址 <span>Base URL</span></label>
+   <input id="baseUrl" type="text" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8000/v1">
+   <p class="note">默认仅本机访问。可使用服务器已有的内网 IPv4，端口 1024–65535，路径固定为 /v1。</p>
+   <label id="lanRow" class="check warn" hidden><input type="checkbox" id="lanOk">确认仅向可信内网开放，已配置防火墙。HTTP 流量为明文。</label>
+   <label for="clientUrl">客户端 HTTPS 地址 <span>可选</span></label>
+   <input id="clientUrl" type="text" autocomplete="off" spellcheck="false" placeholder="https://llm.example.com/v1">
+   <p class="note">仅用于客户端示例。请自行配置反向代理和证书，留空时使用主机地址。</p>
+   <hr>
+   <div class="wide title"><h2>主 API Key</h2><button id="generateKey">${icon("access",15)}生成新 Key</button></div>
+   <div class="keyrow wide"><div><p>当前密钥指纹</p><small>SHA-256 · 前 12 位</small></div><code id="keyId"></code></div>
+   <label for="newKey">更换密钥 <span>留空保留当前 Key</span></label>
+   <div class="flex"><input type="password" id="newKey" maxlength="128" spellcheck="false" autocomplete="new-password" placeholder="${demo?"演示专用，请勿填写真实密钥":"输入自定义 Key 或点击生成"}"><button id="showKey">显示</button><button id="copyKey">复制</button></div>
+   <p class="note">32–128 位字母、数字、下划线或连字符。请先复制新 Key，应用后不能从面板找回。管理和员工密钥保持独立。</p>
+   <label id="savedRow" class="check" hidden><input type="checkbox" id="savedKey">已保存新 Key，了解更换后原 Key 将失效</label>
+   <hr><div class="checks" id="accessHint" role="status"></div>
+   <div class="wide"><button id="undoAccess">还原草稿</button><button id="applyAccess" class="primary">${demo?"模拟应用":"检查并应用"}</button></div>
+  </section>
+  <div><section class="card pad">
+   <div class="wide title"><h2>当前接入信息</h2><button id="testAccess">${icon("play",14)}${demo?"模拟测试":"测试连接"}</button></div>
+   <div id="activeDetails"></div>
+   <p class="note">测试使用当前主机网关，检查鉴权、模型名称和流式返回。测试不访问 HTTPS 别名。</p>
+   <p id="lastCheck" class="note"></p>
+  </section>
+  <section class="card pad">
+   <div class="wide title"><h2>客户端示例</h2><div class="tabs"><button id="usePython">Python</button><button id="useCurl">cURL</button></div></div>
+   <pre class="snippet" id="snippet"></pre>
+   <div class="wide"><small>从环境变量读取 OPENAI_API_KEY</small><button id="copyCode" class="ghost">${icon("copy",15)}复制代码</button></div>
+  </section>
+  <section class="card pad"><div class="wide title"><h2>Docker 数字员工</h2>${badge("独立入口",violet)}</div>
+   <div class="copyline divider">http://hf-api:18000/v1<button id="copyWorker" class="ghost">${icon("copy",15)}复制</button></div>
+   <p class="note">仅限专用网桥。容器从 WORKER_KEY_FILE 读取员工密钥。</p>
+  </section></div>
+ </div>`;
+ $("baseUrl").value=initialAccess?.base||"";$("clientUrl").value=initialAccess?.client||"";
+ for(const id of ["baseUrl","clientUrl","lanOk","savedKey"])$(id).oninput=()=>{if(id==="baseUrl")$("lanOk").checked=false;updateAccess()};
+ $("newKey").oninput=()=>{$("savedKey").checked=false;updateAccess()};
+ $("generateKey").onclick=()=>{
+  const bytes=crypto.getRandomValues(new Uint8Array(32));
+  $("newKey").value=(demo?"sk-demo-":"sk-hf-")+Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+  $("newKey").type="password";$("showKey").textContent="显示";$("newKey").oninput()
+ };
+ $("showKey").onclick=()=>{const show=$("newKey").type==="password";$("newKey").type=show?"text":"password";$("showKey").textContent=show?"隐藏":"显示"};
+ $("copyKey").onclick=()=>copyValue("copyKey",$("newKey").value);
+ $("copyWorker").onclick=()=>copyValue("copyWorker","http://hf-api:18000/v1");
+ $("copyCode").onclick=()=>copyValue("copyCode",$("snippet").textContent);
+ $("usePython").onclick=()=>{codeTab="python";updateAccess()};$("useCurl").onclick=()=>{codeTab="curl";updateAccess()};
+ $("undoAccess").onclick=renderAccess;$("testAccess").onclick=()=>sendAccess("test");
+ $("applyAccess").onclick=()=>{
+  const x=updateAccess();if($("applyAccess").disabled)return;
+  $("summary").textContent=(demo?"仅模拟变更，刷新即可恢复。":"即将修改真机接入配置。")+"\n\n"+x.changes.join("\n")+"\n\n"+x.impact;
+  $("confirm").showModal()
+ };
+ updateAccess()
+}
+async function copyValue(id,value){
+ const b=$(id),label=b.innerHTML;
+ try{await navigator.clipboard.writeText(value);b.textContent="已复制"}
+ catch{b.textContent="请手动复制";if(id==="copyKey")$("newKey").select()}
+ setTimeout(()=>{b.innerHTML=label},1500)
+}
+function updateAccess(){
+ const a=state.access,old=initialAccess,busy=posting||state.pending||state.job.status==="running";
+ const disabled=busy||!a||!state.online||state.stale;
+ const base=$("baseUrl").value.trim(),client=$("clientUrl").value.trim(),secret=$("newKey").value;
+ const changed=base!==old?.base,lan=changed&&!base.startsWith("http://127.0.0.1:");
+ const impact=changed||secret?"将排空请求并重启 API 网关，推理引擎与缓存保留。":"只更新客户端示例地址，网关无需重启。";
+ const changes=[];
+ if(changed)changes.push("监听地址　"+base);
+ if(client!==old?.client)changes.push("客户端地址　"+(client||"使用主机地址"));
+ if(secret)changes.push("更换主 API Key，原 Key 将失效。");
+ $("savedRow").hidden=!secret;$("lanRow").hidden=!lan;
+ $("showKey").disabled=$("copyKey").disabled=!secret;
+ const match=base.match(/^http:\/\/(\d{1,3}(?:\.\d{1,3}){3}):([1-9]\d{3,4})\/v1$/);
+ const ip=match?.[1]||"",port=Number(match?.[2]);
+ const validHost=/^(127\.0\.0\.1$|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip)&&!ip.startsWith("172.30.121.")&&ip.split(".").every(n=>Number(n)<=255&&String(Number(n))===n);
+ const stale=old?.keyId!==a?.keyId||old?.base!==a?.base||old?.client!==a?.client||state.mode!==accessMode;
+ const err=disabled?(busy?"已提交，等待主机验证结果…":"等待网关上线并上报接入信息。"):stale?"当前配置已变化，请还原草稿。":
+ !match||!validHost?"请输入本机回环或内网 IPv4 地址，保留 http:// 和 /v1。":
+ port<1024||port>65535||[8787,18000,30000,30001,30002].includes(port)?"该端口不可用或已保留。":
+ client&&!/^https:\/\/[a-z\d-]+(?:\.[a-z\d-]+)*(?::[1-9]\d{0,4})?\/v1$/i.test(client)?"客户端地址应为 https://域名/v1。":
+ secret&&!/^[A-Za-z0-9_-]{32,128}$/.test(secret)?"请使用 32–128 位有效字符。":
+ secret&&!$("savedKey").checked?"请先保存并确认新 Key。":lan&&!$("lanOk").checked?"请确认内网访问范围。":"";
+ $("applyAccess").disabled=Boolean(err||!changes.length);
+ $("testAccess").disabled=!!disabled;
+ $("accessHint").textContent=err||(changes.length?impact:"当前没有修改。")+(demo?" 演示模式不会访问真机。":"");
+ $("accessHint").classList.toggle("warn",!!err);
+ $("keyId").textContent=a?.keyId||"—";
+ const url=a?.client||a?.base||"—";
+ const details=[["主机监听",a?.base||"—"],["客户端 Base URL",url],["模型名称",model]];
+ $("activeDetails").innerHTML=details.map(([title,val],i)=>'<div class="divider"><small>'+title+'</small><div class="copyline"><span>'+esc(val)+'</span><button class="ghost" id="copyField'+i+'">'+icon("copy",15)+'复制</button></div></div>').join("");
+ details.forEach((r,i)=>$("copyField"+i).onclick=()=>copyValue("copyField"+i,r[1]));
+ const j=state.job;
+ $("lastCheck").textContent=j.time&&!state.pending?"最近操作 · "+clock(j.time)+"　"+j.message:"";
+ $("usePython").classList.toggle("on",codeTab==="python");$("useCurl").classList.toggle("on",codeTab==="curl");
+ $("snippet").textContent=codeTab==="python"?
+ 'from openai import OpenAI\n\nclient = OpenAI(\n    base_url="'+url+'"\n)\nresult = client.chat.completions.create(\n    model="'+model+'",\n    messages=[{"role":"user", "content":"你好"}]\n)\nprint(result.choices[0].message.content)':
+ 'curl "'+url+'/chat/completions" \\\n  -H "Authorization: Bearer $OPENAI_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"model":"'+model+'", "messages":[{"role":"user","content":"你好"}]}\'';
+ return {base,client,secret,impact,changes}
+}
+async function sendAccess(action){
+ $("confirm").close();
+ const x=updateAccess();
+ if($(action==="test"?"testAccess":"applyAccess").disabled)return;
+ posting=true;updateAccess();
+ try{
+  if(demo){
+   if(action==="access"){
+    const keyId=x.secret?Array.from(crypto.getRandomValues(new Uint8Array(6)),v=>v.toString(16).padStart(2,"0")).join(""):initialAccess.keyId;
+    simAccess={base:x.base,client:x.client,keyId}
+   }
+   localJob={time:Date.now()/1000,status:"ok",message:action==="test"?"模拟测试完成，未访问真机":"已模拟应用，未修改真机"}
+  }else{
+   const body={action,before:initialAccess,from:accessMode};
+   if(action==="access")Object.assign(body,{access:{base:x.base,client:x.client},newKey:x.secret,allowLan:$("lanOk").checked});
+   await request("/api/access",{method:"POST",body:JSON.stringify(body)});
+   state.pending=true
+  }
+  if(action==="access"){$("newKey").value="";awaitingAccess=true}
+  paused=false;await load(true);
+  if(page==="access"&&action==="access")renderAccess()
+ }catch(e){alertText(e.message,"failed")}
+ finally{posting=false;if(page==="access")updateAccess()}
+}
+
 init();
 </script>
 </body></html>

@@ -7,7 +7,7 @@
 | 优先级 | 依据 | 风险和处置 |
 |---|---|---|
 | 上线前必须处理 | upstream/hyperflare_86kd/recipe.py 和 recipe_tp8.py 中的 checkpoints[0] | 原始两套包装器均依赖第一个 checkpoint。TP8 改别名和 served_model_name 并不能证明来源改变。实际实例化原版本得到旧权重来源。当前 prepare.py 用新增 1214 的 Recipes 提交，以仓库名和完整 revision 取唯一项，重新绑定两个配方，限制模型列表、请求和探测结果。 |
-| 上线前必须处理 | upstream/deploy/standalone_4x2_router.py 中的 ApiKeyAuthorizer、main、/health | 默认可绑定所有地址，鉴权可选，空密钥或密钥列表为空可能放行。原健康接口返回 200 时后端仍可能离线。gateway.py 强制私有密钥、本机监听、接口白名单，probe.py 逐个直查实例并做鉴权、SSE 和结束标志检查。 |
+| 上线前必须处理 | upstream/deploy/standalone_4x2_router.py 中的 ApiKeyAuthorizer、main、/health | 默认可绑定所有地址，鉴权可选，空密钥或密钥列表为空可能放行。原健康接口返回 200 时后端仍可能离线。gateway.py 强制私有密钥、默认回环监听、接口白名单，probe.py 逐个直查实例并做鉴权、SSE 和结束标志检查。 |
 | 上线前必须处理 | upstream/deploy/start-hyperflare-tp8.sh 第 27–45 行 | 默认主机 2228 GiB、前缀缓存 1728 GiB、48 并发。按预算需 1964.8 GiB，超出本机 1536 GiB。默认 mem_guard 信任输入容量。本站按节点读取内存，取实际总量和空闲加可回收文件页估算的较小值，用较小节点约束交错分配。 |
 | 高 | upstream/deploy/patches/hyperflare-recipes-sm120-pcie.patch | README 指定的 07fa087d 已包含 d727f9d 的 dense_epilogues 修复，整份补丁实际应用失败。对 0146d370，双 TP4 只引入 mhc_overlap 改动；TP8 独立应用 n64 补丁。两份 Recipes 隔离，独立验证补丁目标树。 |
 | 高 | upstream/deploy/export-*.sh 末尾，engine/ignition/cli/serve.py | 从固定绝对路径猜 cache entry，解析失败可退出 0。本站使用引擎明确的 Exported cache entry 输出，检查数量、目录、产物大小，成功后写版本、参数、时间、长度与 SHA-256。启动检查记录和时间大小，完整哈希在验收和维护窗口复查。 |
@@ -41,6 +41,13 @@
 - 管理面使用独立的本机端口、Unix 用户和 systemd 凭据。静态演示页面直接生成示例值。管理 API 要求 Bearer 密钥，参数交给单独的 systemd 一次性服务再次验证，服务只接受固定模式、参数区间和命令。浏览器不能指定命令、主机、挂载或模型路径。保护 root 持有的代码、单元、配置和密钥目录。面板账号可请求服务重启，应将它视为敏感运维账号。
 - 员工入口要求独立密钥和私有网桥，受员工和全局两级并发限制。容器禁止使用 host 网络、GPU、特权模式和 Docker socket。员工网络内的 HTTP 适用于同机可信应用，禁止将未审核的容器加入该网桥。资源组只限制加入的成员，CPU 配额不等于物理核隔离。
 - 在真机验证修改前后 memory.max、cpu.max、流式完成标志、来源 IP 和错误率。模拟回滚只能检验逻辑分支。断电、持续 OOM、权限异常、旧核心损坏等均可能需要手动恢复。先在隔离的维护窗口演练。
+
+### 接入设置的验证边界
+
+1. 网关与探针共用 access.json。主机地址限回环或真实网卡上的 RFC 1918 IPv4，拒绝通配、公网、专用网桥和冲突端口。外部 HTTPS 别名只用于复制示例。管理端不向任意客户端提供的网址发送密钥。启用内网 HTTP 时上层必须提供可信传输和访问控制。
+2. 管理页面只回传既有密钥的 SHA-256 前 12 个十六进制字符。新 Key 在提交时经管理隧道进入面板，在 Linux 同一网络命名空间内用单次抽象 Unix socket 交给 UID 0 的控制程序，60 秒未领取即关闭。任务 JSON 只含交接标识，生效凭据以原子替换方式写入专用文件。安装者需保护面板和控制单元的执行权限。
+3. 网关变更验证新进程的启动时间、地址、密钥指纹、并发上限与授权 SSE。模型变更额外从 systemd MainPID 的子进程命令行验证各实例端口、前缀缓存、显存预留和调度参数。内存上限和命令行校验无法证明缓存已经填满，仍需观察实测驻留量。
+4. 浏览器联调用真实 HTTP 面板和网关、更换监听端口、验证旧密钥失效并注入探测故障。引擎、systemd、控制程序的特权身份和进程树为测试替身。真机须再验收操作系统权限、并发排空、监听范围、重启持久性和失败恢复。
 
 ## 可重复检查和边界
 

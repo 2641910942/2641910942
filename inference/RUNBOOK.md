@@ -140,7 +140,9 @@ sudo ./start-tp8.sh --status
 sudo ls -lh /srv/hf/logs
 ```
 
-先在隔离环境验收，主入口只监听 127.0.0.1:8000。启用数字员工时另有 172.30.121.1:18000，仅绑定 br-hf-workers。运行 [员工探针](dashboard/README.md#接入-docker-数字员工)，核对面板上员工 IP、活动请求与实际配额。网关检查主密钥、限制 32 个在途请求和 16 MiB 请求体，支持带 Content-Length 的 JSON 输入、普通响应和流式 SSE。仅开放 `GET /v1/models`、`POST /v1/chat/completions`。实例端口没有二次鉴权，主机仅供可信推理服务和隔离的员工容器使用，禁止其他租户共享。不要直接转发 30000–30002。
+先在隔离环境验收，主入口默认监听 127.0.0.1:8000。启用数字员工时另有 172.30.121.1:18000，仅绑定 br-hf-workers。运行 [员工探针](dashboard/README.md#接入-docker-数字员工)，核对面板上员工 IP、活动请求与实际配额。网关检查主密钥、限制 32 个在途请求和 16 MiB 请求体，支持带 Content-Length 的 JSON 输入、普通响应和流式 SSE。仅开放 `GET /v1/models`、`POST /v1/chat/completions`。实例端口没有二次鉴权，主机仅供可信推理服务和隔离的员工容器使用，禁止其他租户共享。不要直接转发 30000–30002。
+
+从 [API 接入页](dashboard/README.md#设置-api-地址和-key) 调整主机监听地址与主 API Key。验收时先测试默认地址，在隔离的维护窗口更换至另一个空闲端口并轮换密钥。等待“主机已生效”，核对 ss -ltnp 中的新端口，确认新密钥可请求 1214、旧密钥返回 401，并以管理员终端确认 hf-engine 的 MainPID 没有改变。做一次正常的服务重启演练后，复核设置仍然有效。改主机地址后同步修改隧道目标、反向代理上游和使用该地址的应用。以下命令按默认配置示例。
 
 开发机用 SSH 私有隧道，或按 [示例](ops/nginx.conf.example) 在 VPN 内启用 TLS，并先替换示例地址、证书、访问网段，执行 `nginx -t`。只开放受信任来源，严格保护管理入口。不要把这个共享密钥网关直接投入多租户公网；需要另外部署分客户鉴权、计费配额、审计、模型访问和内容治理。
 
@@ -148,13 +150,13 @@ sudo ls -lh /srv/hf/logs
 ssh -N -L 127.0.0.1:8000:127.0.0.1:8000 user@server
 ```
 
-客户端在另一终端安全注入环境变量 `HF_API_KEY`，不要打印密钥。使用 OpenAI Python SDK 时可运行以下请求。
+客户端在另一终端安全注入环境变量 `OPENAI_API_KEY`，不要打印密钥。使用 OpenAI Python SDK 时可运行以下请求。
 
 ```python
 import os
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key=os.environ["HF_API_KEY"])
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key=os.environ["OPENAI_API_KEY"])
 for part in client.chat.completions.create(
     model="DeepSeek-V4.1-Flash-1214",
     messages=[{"role": "user", "content": "用一句话说明张量并行。"}],
@@ -191,4 +193,4 @@ done
 - 观察 `nvidia-smi dmon`、`numastat -m`、`vmstat 5`、`free -h`、`df -h /srv/hf`、`journalctl -k` 和 `/srv/hf/logs`。每个后端检查 `/health` 与 `/metrics`，定时以探针验证 API。限制日志大小，定期轮转，实例异常退出会由 systemd 限次重启。双 TP4 的两个进程统一托管，任一退出会一起重启，不能视为高可用集群。
 - 选定模式并完成重启演练后才考虑开机自启。只启用一个 API 模板，例如 `sudo systemctl enable hf-api@tp8.service`。它会拉起对应引擎。更换默认时先 disable 前一个再 enable 新的。若数据盘晚于 systemd 读取单元挂载，外部符号链接可能无法在引导时解析；先验开机顺序，不能保证时保持手动启动，或由系统管理员将单元副本安装到系统盘。
 - 切换失败先检查 `systemctl status hf-engine@tp8 hf-api@tp8`、磁盘、服务日志和端口。手工恢复时先 `sudo ./start-tp8.sh --stop`，确认资源释放，复查旧核心后 `sudo ./start-tp4.sh --start`，反方向同理。脚本只处理自己名下服务，不会杀无关进程。切换前请自行通过入口排空请求。
-- 主 API 密钥轮换时在同目录生成 32 字节随机十六进制新文件，root:hf-api、0640，原子替换并重启当前 API 单元，撤销旧密钥并复测。数据迁移要保护密钥、签名和令牌。保留软硬链接、权限、属主与独立加密备份，不向 Git 提交数据目录。
+- 正常轮换主 API 密钥使用面板。维护窗口人工恢复时，在同目录生成 32 字节随机十六进制新文件，root:hf-api、0640，原子替换并重启当前 API 单元，撤销旧密钥并复测。数据迁移要保护密钥、签名和令牌。保留软硬链接、权限、属主与独立加密备份，不向 Git 提交数据目录。

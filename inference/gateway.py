@@ -5,10 +5,10 @@ import ipaddress
 import socket
 import time
 
+import access
 import settings
 from traffic import Traffic
 import json
-from pathlib import Path
 import re
 import sys
 import threading
@@ -20,7 +20,7 @@ sys.path.insert(0, str(UP / "deploy"))
 import standalone_4x2_router as upstream
 import tf500_dual_proxy as dp
 
-KEY = Path("/srv/hf/secrets/api.key")
+KEY = access.KEY
 WORKER_KEY = KEY.with_name("workers.key")
 WORKER_LIMIT = 8
 MAX_BYTES = 16 * 1024 * 1024
@@ -28,9 +28,19 @@ MAX_BYTES = 16 * 1024 * 1024
 
 def read_key(path=KEY):
     value = path.read_text(encoding="ascii").strip()
-    if path.stat().st_mode & 0o007 or not re.fullmatch(r"[a-f0-9]{64}", value):
+    if path.stat().st_mode & 0o007:
+        raise ValueError("Incorrect key file permissions")
+    if path == KEY:
+        return access.validate_key(value)
+    if not re.fullmatch(r"[a-f0-9]{64}", value):
         raise ValueError("Generate a private 256-bit hex API key; check permissions")
     return value
+
+
+class LocalGateway(upstream.StreamingRouterHTTPServer):
+    def verify_request(self, request, client_address):
+        peer = client_address[0]
+        return peer == "127.0.0.1" or access.private(peer)
 
 
 class ModelProbe(dp.BackendModeProbe):
@@ -39,7 +49,7 @@ class ModelProbe(dp.BackendModeProbe):
         return ok and name == MODEL, name
 
 
-def server(ports, key, listen=8000, limit=32, *, worker_key=None, worker_limit=WORKER_LIMIT):
+def server(ports, key, listen=8000, limit=32, *, host="127.0.0.1", worker_key=None, worker_limit=WORKER_LIMIT):
     if not key:
         raise ValueError("Missing API key")
     if worker_key is not None and (not worker_key or worker_key == key):
@@ -84,7 +94,9 @@ def server(ports, key, listen=8000, limit=32, *, worker_key=None, worker_limit=W
             self.worker = worker_key is not None and hmac.compare_digest(supplied, worker_key)
             if getattr(self.server, "bridge", False):
                 return self.worker
-            return self.worker or super()._check_auth()
+            if self.worker:
+                return self.client_address[0] == "127.0.0.1"
+            return super()._check_auth()
 
         def _handle(self):
             self.connection.settimeout(65)
@@ -144,7 +156,9 @@ def server(ports, key, listen=8000, limit=32, *, worker_key=None, worker_limit=W
             finally:
                 tokens.release()
 
-    api = upstream.StreamingRouterHTTPServer(("127.0.0.1", listen), Handler)
+    if host != "127.0.0.1" and not access.private(host):
+        raise ValueError("Only a local or private address is allowed")
+    api = LocalGateway((host, listen), Handler)
     api.traffic = traffic
     return api
 
@@ -175,7 +189,11 @@ def serve_workers(handler):
 if __name__ == "__main__":
     workers = read_key(WORKER_KEY) if WORKER_KEY.exists() else None
     mode = sys.argv[1]
-    with server(PORTS[mode], read_key(), worker_key=workers, worker_limit=settings.load()["jobs"]) as api:
+    binding, key, jobs = access.load(), read_key(), settings.load()["jobs"]
+    host, port = access.check_local(binding["base"])
+    with server(PORTS[mode], key, listen=port, host=host, worker_key=workers, worker_limit=jobs) as api:
+        api.traffic.access = access.identity(binding, key)
+        api.traffic.jobs = jobs
         if settings.LIVE.parent.exists():
             threading.Thread(target=api.traffic.record, args=(mode,), daemon=True).start()
         if workers:

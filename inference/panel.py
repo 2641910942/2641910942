@@ -13,6 +13,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+import access
 import settings as s
 from runtime import PORTS, GIB
 
@@ -139,7 +140,8 @@ class Collector:
             cx.execute("INSERT OR REPLACE INTO history VALUES (?,?)", (now, json.dumps(row)))
             cx.execute("DELETE FROM history WHERE ts < ?", (now - 86400,))
         self.previous = row
-        self.latest = dict(row, gpus=gpus(), host=host(), peers=live.get("peers", []), since=live.get("since"))
+        self.latest = dict(row, gpus=gpus(), host=host(), peers=live.get("peers", []),
+                           since=live.get("since"))
 
     def run(self):
         while True:
@@ -157,8 +159,12 @@ class Collector:
                 avg(json_extract(data,'$.decode')), avg(json_extract(data,'$.tcp')),
                 avg(json_extract(data,'$.hit')) FROM history WHERE ts>=? GROUP BY ts/? ORDER BY 1""",
                                 (now - span, max(5, span // 120))).fetchall()
-        return dict(**self.latest, history=points, config=s.load(), job=read_json(s.RESULT),
-                    pending=s.JOB.exists(), stale=now - self.latest.get("time", 0) > 15)
+        live = read_json(s.LIVE)
+        current = access.snapshot(live) if now - live.get("time", 0) <= 6 else None
+        pending = read_json(s.JOB)
+        age = now - pending.get("at", now) if isinstance(pending, dict) else 0
+        return dict(self.latest, access=current, history=points, config=s.load(), job=read_json(s.RESULT),
+                    pending=s.JOB.exists(), pendingAge=age, stale=now - self.latest.get("time", 0) > 15)
 
 
 def server(collector, key, port=8787):
@@ -166,7 +172,34 @@ def server(collector, key, port=8787):
         raise ValueError("A separate management key is required")
     submitting = threading.Lock()
 
+    def access_job(req, latest):
+        live = read_json(s.LIVE)
+        before = access.snapshot(live)
+        if (not before or req["before"] != before or live["mode"] != latest["mode"]
+                or time.time() - live["time"] > 6):
+            raise ValueError("网关配置已变化或未就绪，请刷新")
+        if req["action"] == "test":
+            return dict(action="test", before=before)
+        if req["action"] != "access":
+            raise ValueError("未知操作")
+        cfg = access.validate(req["access"])
+        secret = req["newKey"]
+        if type(secret) is not str:
+            raise ValueError("密钥格式无效")
+        if secret:
+            access.validate_key(secret)
+            if hmac.compare_digest(secret, key):
+                raise ValueError("不能使用管理密钥")
+        if cfg["base"] != before["base"]:
+            host, _ = access.check_local(cfg["base"], free=True)
+            if host != "127.0.0.1" and req.get("allowLan") is not True:
+                raise ValueError("请确认仅在受信任的内网中开放服务")
+        return dict(action="access", before=before, access=cfg,
+                    allowLan=req.get("allowLan") is True, channel=access.handoff(secret) if secret else "")
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15
+
         def log_message(self, *_args):
             pass
 
@@ -201,29 +234,39 @@ def server(collector, key, port=8787):
         def do_POST(self):
             if not self.authorized():
                 return self.reply({}, 401)
-            if self.path != "/api/apply" or self.headers.get("Content-Type") != "application/json":
+            if self.path not in ("/api/apply", "/api/access") or self.headers.get("Content-Type") != "application/json":
                 return self.reply({}, 400)
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 1 <= length <= 4096:
                     raise ValueError("无效请求")
                 req = json.loads(self.rfile.read(length))
-                mode, cfg = req["mode"], s.validate(req["config"])
-                latest = collector.latest
-                if not latest.get("online") or time.time() - latest["time"] > 15:
-                    raise ValueError("服务未就绪或数据过期")
-                if s.budget(mode, cfg, latest["host"]["total"]) < (192 if mode == "tp8" else 256):
-                    raise ValueError("主机内存余量不足")
                 with submitting:
+                    latest = collector.latest
+                    if not latest.get("online") or time.time() - latest["time"] > 15:
+                        raise ValueError("服务未就绪或数据过期")
                     if s.JOB.exists() or read_json(s.RESULT).get("status") == "running":
                         return self.reply({"error": "已有操作进行中"}, 409)
-                    if req["from"] != latest["mode"] or req["before"] != s.load():
-                        return self.reply({"error": "配置已变化，请刷新"}, 409)
-                    s.write_json(s.JOB, dict(mode=mode, config=cfg, before=s.load(),
-                                             source=latest["mode"], at=time.time()), 0o600)
+                    if req["from"] != latest["mode"]:
+                        return self.reply({"error": "模式已变化，请刷新"}, 409)
+                    if self.path == "/api/access":
+                        job = access_job(req, latest)
+                    else:
+                        mode, cfg = req["mode"], s.validate(req["config"])
+                        if s.budget(mode, cfg, latest["host"]["total"]) < (192 if mode == "tp8" else 256):
+                            raise ValueError("主机内存余量不足")
+                        old = s.load()
+                        if req["before"] != old:
+                            return self.reply({"error": "配置已变化，请刷新"}, 409)
+                        job = dict(mode=mode, config=cfg, before=old)
+                    s.write_json(s.JOB, dict(job, source=latest["mode"], at=time.time()), 0o600)
                 self.reply({"ok": True}, 202)
-            except (KeyError, TypeError, ValueError) as exc:
+            except (KeyError, TypeError, UnicodeError, json.JSONDecodeError, RecursionError):
+                self.reply({"error": "无效的请求参数"}, 400)
+            except ValueError as exc:
                 self.reply({"error": str(exc)}, 400)
+            except (OSError, subprocess.SubprocessError):
+                self.reply({"error": "主机无法核对网卡或提交变更，请检查面板服务"}, 503)
 
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 

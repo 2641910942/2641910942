@@ -9,5 +9,5 @@ ExecStart=/usr/bin/python3 -Bu apply_settings.py
 TimeoutStartSec=60min
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/srv/hf/config /srv/hf/panel /srv/hf/control.lock
+ReadWritePaths=/srv/hf/config /srv/hf/panel /srv/hf/control.lock /srv/hf/secrets
 ProtectHome=yes

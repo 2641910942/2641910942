@@ -11,11 +11,12 @@ import threading
 import time
 from unittest.mock import patch
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import panel
 import settings as s
+from test_access import AccessFlow, control, free_base, probe, access
 
 
 @contextmanager
@@ -52,8 +53,28 @@ def demo(page):
         page.click('nav [data-nav="users"]')
         page.fill("#search", "172.30")
         assert page.locator("#peers tr").count() == 3
+        page.click('nav [data-nav="access"]')
+        page.fill("#baseUrl", "http://0.0.0.0:8100/v1")
+        assert page.is_disabled("#applyAccess")
+        page.fill("#baseUrl", "http://10.20.30.40:8100/v1")
+        assert page.is_disabled("#applyAccess")
+        page.check("#lanOk")
+        page.fill("#clientUrl", "https://llm.example.com/v1")
+        page.click("#generateKey")
+        assert page.input_value("#newKey").startswith("sk-demo-")
+        assert page.is_disabled("#applyAccess")
+        page.check("#savedKey")
+        page.click("#applyAccess")
+        page.click("#apply")
+        page.wait_for_selector("#alert:not([hidden])")
+        assert "10.20.30.40" in page.inner_text("#activeDetails")
+        assert not page.input_value("#newKey")
+        page.click("#useCurl")
+        assert "https://llm.example.com/v1/chat/completions" in page.inner_text("#snippet")
+        page.click("#testAccess")
+        assert "模拟测试" in page.inner_text("#lastCheck")
         page.set_viewport_size({"width": 390, "height": 844})
-        for tab in ("overview", "trend", "users", "gpu", "settings"):
+        for tab in ("overview", "trend", "users", "gpu", "settings", "access"):
             page.click(f'nav [data-nav="{tab}"]')
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), tab
 
@@ -87,6 +108,58 @@ def admin(page, tmp):
             assert panel.read_json(s.JOB)["config"]["tp8"]["cache"] == 960
 
 
+def gateway_ui(page):
+    flow = AccessFlow("test_change_then_recover")
+    try:
+        flow.setUp()
+        page.goto(f"http://127.0.0.1:{flow.console}")
+        page.fill("#password", flow.admin)
+        page.click("#signin button")
+        page.click('nav [data-nav="access"]')
+        base = free_base()
+        page.fill("#baseUrl", base)
+        page.click("#generateKey")
+        value = page.input_value("#newKey")
+        assert value.startswith("sk-hf-")
+        page.check("#savedKey")
+        page.click("#applyAccess")
+        assert value not in page.inner_text("#summary")
+        with page.expect_response("**/api/access") as response:
+            page.click("#apply")
+        assert response.value.status == 202
+        assert value not in s.JOB.read_text()
+        control.main()
+        page.click("#refresh")
+        expect(page.locator("#baseUrl")).to_have_value(base)
+        assert "主机已生效" in page.inner_text("#lastCheck")
+        assert not page.input_value("#newKey")
+        assert value not in page.content()
+        assert flow.api.server_port == access.endpoint(base)[1]
+        assert probe.get(flow.api.server_port, "/v1/models", value)[0] == 200
+        assert probe.get(flow.api.server_port, "/v1/models", flow.initial)[0] == 401
+        page.click("#pause")
+        page.click("#action")
+        page.fill("#cache", "960")
+        page.fill("#reserve", "4")
+        page.select_option("#policy", "throughput")
+        page.click("#review")
+        with page.expect_response("**/api/apply") as response:
+            page.click("#apply")
+        assert response.value.status == 202
+        expect(page.locator("#alert")).to_contain_text("已提交")
+        assert "暂停" in page.inner_text("#pause")
+        flow.apply_model_fixture()
+        page.click("#refresh")
+        expect(page.locator("#alert")).to_contain_text("引擎启动参数")
+        assert s.load()["tp8"] == dict(cache=960, reserve=4, policy="throughput")
+        assert flow.launch[flow.launch.index("--prefix-cache-memory")+1] == "960G"
+        assert flow.launch[flow.launch.index("--memory-limit")+1] == "-4G"
+        assert flow.launch[flow.launch.index("--scheduler-policy")+1] == "throughput"
+        assert probe.get(flow.api.server_port, "/v1/models", value)[0] == 200
+    finally:
+        flow.doCleanups()
+
+
 if __name__ == "__main__":
     with sync_playwright() as pl, tempfile.TemporaryDirectory() as directory:
         browser = pl.chromium.launch(executable_path=shutil.which("chromium"), headless=True)
@@ -96,6 +169,7 @@ if __name__ == "__main__":
         page.on("pageerror", lambda e: errors.append(str(e)))
         demo(page)
         admin(page, Path(directory))
+        gateway_ui(page)
         browser.close()
         assert not errors, errors
         print("Desktop, mobile, demo, login and configuration OK")

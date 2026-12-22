@@ -7,6 +7,7 @@ import stat
 import subprocess as sp
 import time
 
+import access
 import settings as s
 from panel import host, read_json
 from runtime import GIB, PORTS
@@ -69,14 +70,109 @@ def stop(mode, full):
     run("systemctl", "stop", *units)
 
 
-def start(mode):
-    run("systemctl", "start", f"hf-engine@{mode}", f"hf-api@{mode}")
+def verify_launch(mode, cfg, proc=Path("/proc")):
+    """Check the live flare processes managed by runtime.supervise, not just the JSON file."""
+    pid = sp.check_output(["systemctl", "show", "-p", "MainPID", "--value", f"hf-engine@{mode}"],
+                          text=True, timeout=10).strip()
+    if not pid.isdecimal() or pid == "0":
+        raise RuntimeError("引擎未运行")
+    children = (proc / pid / "task" / pid / "children").read_text().split()
+    ports = []
+    item = cfg[mode]
+    reserve = int(item["reserve"] * 1024)
+    flags = {"--prefix-cache-memory": f'{item["cache"]}G', "--scheduler-policy": item["policy"],
+             "--memory-limit": f"-{reserve}M" if reserve % 1024 else f"-{reserve // 1024}G"}
+    for child in children:
+        argv = (proc / child / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
+        if len(argv) < 2 or Path(argv[0]).name != "flare" or argv[1] != "run":
+            continue
+        if any(argv.count(k) != 1 or argv[argv.index(k)+1] != v for k, v in flags.items()):
+            raise RuntimeError("引擎参数不匹配")
+        ports.append(int(argv[argv.index("--port")+1]))
+    if sorted(ports) != list(PORTS[mode]):
+        raise RuntimeError("未找到预期的引擎实例")
+
+
+def start(mode, full=True):
+    started = time.time()
+    units = ([f"hf-engine@{mode}"] if full else []) + [f"hf-api@{mode}"]
+    run("systemctl", "start", *units)
+    cfg = s.load()
+    identity = access.identity(access.load(), access.KEY.read_text().strip())
+    for _ in range(30):
+        live = read_json(s.LIVE)
+        if (live.get("since", 0) >= started and live.get("mode") == mode
+                and live.get("access") == identity and live.get("jobs") == cfg["jobs"]):
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("网关未报告新的参数或密钥指纹")
     check(mode, wait=True)
+    if full:
+        verify_launch(mode, cfg)
     s.DRAIN.unlink(missing_ok=True)
     check(mode)
 
 
+def apply_access(req):
+    mode = req["source"]
+    live = read_json(s.LIVE)
+    old = access.load()
+    previous = access.validate_key(access.KEY.read_text().strip())
+    if (mode not in PORTS or abs(time.time() - req["at"]) > 60 or live.get("mode") != mode
+            or abs(time.time() - live["time"]) > 6 or access.snapshot(live) != req["before"]
+            or live.get("access") != access.identity(old, previous)):
+        raise ValueError("网关状态已变化或请求过期")
+    if req["action"] == "test":
+        result("running", "正在检查当前网关的模型、鉴权与流式响应")
+        check(mode)
+        result("ok", "当前网关已通过 1214 模型、鉴权与 SSE 测试")
+        return
+
+    new = access.validate(req["access"])
+    secret = access.receive(req["channel"]) if req["channel"] else previous
+    rotate = secret != previous
+    if rotate:
+        for name in ("panel.key", "workers.key"):
+            other = access.KEY.with_name(name)
+            if other.exists() and other.read_text().strip() == secret:
+                raise ValueError("主 API Key 不可复用管理或员工密钥")
+    rebind = new["base"] != old["base"]
+    if rebind:
+        host, _ = access.check_local(new["base"], free=True)
+        if host != "127.0.0.1" and req.get("allowLan") is not True:
+            raise ValueError("需确认内网访问")
+    if not (rotate or rebind):
+        s.write_json(access.FILE, new, 0o644)
+        result("ok", "已保存客户端地址，未改动监听或反向代理")
+        return
+    result("running", "检查原网关并等待在途请求结束")
+    check(mode)
+    drain(mode)
+    try:
+        stop(mode, False)
+        if rotate:
+            access.replace_key(secret)
+        s.write_json(access.FILE, new, 0o644)
+        result("running", "正在核对新监听地址、密钥指纹和流式响应")
+        start(mode, full=False)
+    except Exception:
+        result("running", "正在恢复原网关地址和密钥")
+        try:
+            stop(mode, False)
+        finally:
+            if rotate:
+                access.replace_key(previous)
+            s.write_json(access.FILE, old, 0o644)
+        start(mode, full=False)
+        result("failed", "网关变更失败，已恢复原地址和密钥并通过检查")
+        return
+    result("ok", "主机已生效 · 网关地址、密钥指纹、鉴权与 SSE 均已验证")
+
+
 def apply(req):
+    if req.get("action") in ("test", "access"):
+        return apply_access(req)
     old, cfg = s.load(), s.validate(req["config"])
     source, target = req["source"], req["mode"]
     if source not in PORTS or target not in PORTS or old != req["before"] or abs(time.time() - req["at"]) > 60:
@@ -111,7 +207,7 @@ def apply(req):
             workers(cfg)
         if restart:
             result("running", "正在启动服务与验证推理")
-            start(target)
+            start(target, full)
     except Exception:
         result("running", "应用失败，正在恢复原配置")
         try:
@@ -124,10 +220,11 @@ def apply(req):
                 workers(old)
         finally:
             if restart:
-                start(source)
+                start(source, full)
         result("failed", "应用失败，已恢复原配置并通过检查")
         return
-    result("ok", "配置已应用")
+    result("ok", "主机已生效 · " + ("引擎启动参数、网关与 SSE 已验证" if full else
+            "网关并发和 SSE 已验证" if restart else "已核对员工资源组实际配额"))
 
 
 def main():
@@ -142,8 +239,8 @@ def main():
                     apply(json.loads(job.read(4097)))
             finally:
                 s.DRAIN.unlink(missing_ok=True)
-    except (ValueError, KeyError, TypeError) as exc:
-        result("failed", f"参数检查未通过：{str(exc)[:120]}")
+    except (ValueError, KeyError, TypeError):
+        result("failed", "参数检查未通过，请检查当前配置、密钥是否重复及资源余量")
     except Exception as exc:
         result("failed", f"操作未完成，请检查服务、配置和日志 ({type(exc).__name__})")
         raise

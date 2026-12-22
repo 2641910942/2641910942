@@ -2,9 +2,11 @@
 
 Ubuntu Server 24.04 LTS（x86_64）专用。单机推理，提供带密钥的 OpenAI 兼容 Chat Completions API。入口只接受 `DeepSeek-V4.1-Flash-1214`。两套服务共用一份原始权重，各自导出独立核心，互斥使用八张卡。
 
-**[浅色模拟看板](dashboard/README.md) · [下载后免密打开](dashboard/index.html) · [参数截图](dashboard/settings.png)**
+**[浅色模拟看板](dashboard/README.md) · [下载后免密打开](dashboard/index.html) · [参数截图](dashboard/settings.png) · [API 接入截图](dashboard/access.png)**
 
 [![1214 推理控制台模拟数据](dashboard/preview.png)](dashboard/README.md)
+
+“API 接入”页可修改主机监听地址、设置或生成主 API Key、测试当前网关并复制客户端示例。仅修改客户端 HTTPS 别名时不改网关。详见 [接入与验证](dashboard/README.md#设置-api-地址和-key)。
 
 在“模型参数”页调节模式、主机 KV 前缀缓存、显存预留、调度和 Docker 员工配额。真机通过本地管理端口 8787 和独立密钥登录。主机缓存上限 1 TiB，GPU KV 另计。数字员工共用 32 GiB、16 个逻辑核的 CPU 时间和 8 路推理并发。默认值可调，配额只约束指定容器组。
 
