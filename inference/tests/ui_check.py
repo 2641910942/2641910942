@@ -34,6 +34,7 @@ def demo(page):
     with live(http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)) as url:
         page.goto(url)
         assert "模拟数据" in page.inner_text("#status")
+        assert page.text_content(".side > :first-child") == "运行监控"
         assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "light"
         page.click("#action")
         assert "243.2" in page.inner_text("#budget")
@@ -49,7 +50,9 @@ def demo(page):
         page.click('[data-span="3600"]')
         with page.expect_download() as download:
             page.click("#csv")
-        assert "prefill_tps" in download.value.path().read_text()
+        header, *rows = download.value.path().read_text().splitlines()
+        assert header == "unix,prefill_tps,decode_tps,tcp,hit_pct,generated_tokens_total"
+        assert rows and all(len(row.split(",")) == 6 for row in rows)
         page.click('nav [data-nav="users"]')
         page.fill("#search", "172.30")
         assert page.locator("#peers tr").count() == 3
@@ -59,6 +62,9 @@ def demo(page):
         page.fill("#baseUrl", "http://10.20.30.40:8100/v1")
         assert page.is_disabled("#applyAccess")
         page.check("#lanOk")
+        for invalid in ("https://-invalid.example/v1", "https://llm.example.com:65536/v1"):
+            page.fill("#clientUrl", invalid)
+            assert page.is_disabled("#applyAccess")
         page.fill("#clientUrl", "https://llm.example.com/v1")
         page.click("#generateKey")
         assert page.input_value("#newKey").startswith("sk-demo-")
@@ -83,7 +89,7 @@ def admin(page, tmp):
     token = secrets.token_hex(32)
     fake_metrics = dict(generated_tokens_total=10, prefill_tokens_total=299)
     with patch.multiple(s, JOB=tmp/"request.json", ACTIVE=tmp/"settings.json",
-                        RESULT=tmp/"result.json", LIVE=tmp/"live.json"):
+                        RESULT=tmp/"result.json", LIVE=tmp/"live.json", DRAIN=tmp/"drain"):
         s.write_json(s.LIVE, dict(mode="tp8", time=time.time(), peers=[], tcp=1, workers=0, active=1))
         collector = panel.Collector(tmp/"db")
         with patch.object(panel, "host", return_value=dict(total=1536, workers=10, free=240)), \
@@ -97,15 +103,21 @@ def admin(page, tmp):
             page.fill("#password", "bad")
             page.click("#signin button")
             page.wait_for_selector("#authErr:not(:empty)")
+            s.DRAIN.touch()
             page.fill("#password", token)
             page.click("#signin button")
+            expect(page.locator("#status")).to_contain_text("维护中")
             page.click("#action")
             page.fill("#cache", "960")
+            expect(page.locator("#review")).to_be_disabled()
+            s.DRAIN.unlink()
+            page.click("#refresh")
+            expect(page.locator("#status")).to_contain_text("运行中")
             page.click("#review")
             with page.expect_response(url + "/api/apply") as response:
                 page.click("#apply")
             assert response.value.status == 202
-            assert panel.read_json(s.JOB)["config"]["tp8"]["cache"] == 960
+            assert s.read_json(s.JOB)["config"]["tp8"]["cache"] == 960
 
 
 def gateway_ui(page):

@@ -2,13 +2,11 @@
 import hashlib
 import ipaddress
 import json
-import os
 import re
 import secrets
 import socket
 import struct
 import subprocess
-import tempfile
 import threading
 import time
 
@@ -83,19 +81,14 @@ def identity(cfg, key):
 
 
 def replace_key(value):
-    validate_key(value)
-    owner = KEY.stat()
-    with tempfile.NamedTemporaryFile(dir=KEY.parent, delete=False) as tmp:
-        try:
-            tmp.write((value + "\n").encode("ascii"))
-            tmp.flush()
-            os.fchown(tmp.fileno(), owner.st_uid, owner.st_gid)
-            os.fchmod(tmp.fileno(), 0o640)
-            os.fsync(tmp.fileno())
-            os.replace(tmp.name, KEY)
-        except BaseException:
-            os.unlink(tmp.name)
-            raise
+    s.write_atomic(KEY, validate_key(value) + "\n", 0o640, owner=KEY.stat())
+
+
+def check_binding(old, new, allow_lan):
+    if old["base"] != new["base"]:
+        host, _ = check_local(new["base"], free=True)
+        if host != "127.0.0.1" and allow_lan is not True:
+            raise ValueError("请确认仅在受信任的内网中开放服务")
 
 
 def handoff(value):

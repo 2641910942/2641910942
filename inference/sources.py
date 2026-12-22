@@ -41,7 +41,7 @@ def prepare(base, submodules=True):
         # Compute the exact desired tree in an isolated index, including on re-runs.
         with tempfile.TemporaryDirectory() as scratch:
             env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / "index"))
-            def index(*args):
+            def index(*args, path=path, env=env):
                 return sp.check_output(["git", *args], cwd=path, env=env, text=True).strip()
             index("read-tree", "HEAD")
             if patch:

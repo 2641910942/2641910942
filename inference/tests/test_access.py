@@ -8,7 +8,6 @@ import secrets
 import socket
 import tempfile
 import threading
-import time
 import unittest
 from unittest.mock import patch
 
@@ -157,12 +156,12 @@ class AccessFlow(unittest.TestCase):
                 patch.object(control, "host", return_value=dict(total=1536, workers=8)):
             control.main()
         self.allow_engine = False
-        self.assertEqual(panel.read_json(s.RESULT)["status"], "ok")
+        self.assertEqual(s.read_json(s.RESULT)["status"], "ok")
 
     def submit(self, change=None, secret="", action="access", token=None, old=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.console, timeout=5)
         try:
-            body = {"action": action, "from": "tp8", "before": old or access.snapshot(panel.read_json(s.LIVE)),
+            body = {"action": action, "from": "tp8", "before": old or access.snapshot(s.read_json(s.LIVE)),
                     "newKey": secret, "access": change or self.before}
             conn.request("POST", "/api/access", json.dumps(body), {"Authorization": "Bearer "+(token or self.admin),
                                                                    "Content-Type": "application/json"})
@@ -174,7 +173,7 @@ class AccessFlow(unittest.TestCase):
 
     def test_change_then_recover(self):
         old_port = self.api.server_port
-        old_identity = access.snapshot(panel.read_json(s.LIVE))
+        old_identity = access.snapshot(s.read_json(s.LIVE))
         new = dict(base=free_base(), client="https://llm.example.com/v1")
         credential = "sk-hf-"+secrets.token_hex(32)
         self.assertEqual(self.submit(new, credential, token=self.initial), 401)
@@ -183,7 +182,7 @@ class AccessFlow(unittest.TestCase):
         self.assertNotIn(credential, s.JOB.read_text())
         self.assertEqual(self.submit(new, credential), 409)
         control.main()
-        self.assertEqual(panel.read_json(s.RESULT)["status"], "ok")
+        self.assertEqual(s.read_json(s.RESULT)["status"], "ok")
         self.assertFalse(s.DRAIN.exists() or s.JOB.exists())
         self.assertNotEqual(old_port, self.api.server_port)
         self.assertEqual(self.api.server_port, access.endpoint(new["base"])[1])
@@ -209,7 +208,7 @@ class AccessFlow(unittest.TestCase):
         self.failure = True
         self.assertEqual(self.submit(dict(new, base=free_base()), secrets.token_hex(32)), 202)
         control.main()
-        self.assertEqual(panel.read_json(s.RESULT)["status"], "failed")
+        self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
         self.assertEqual(access.load()["base"], new["base"])
         self.assertEqual(gateway.read_key(access.KEY), credential)
         self.assertEqual(probe.get(self.api.server_port, "/v1/models", credential)[0], 200)
@@ -224,5 +223,5 @@ class AccessFlow(unittest.TestCase):
         (self.tmp/"workers.key").write_text(worker)
         self.assertEqual(self.submit(secret=worker), 202)
         control.main()
-        self.assertEqual(panel.read_json(s.RESULT)["status"], "failed")
+        self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
         self.assertEqual(gateway.read_key(access.KEY), self.initial)

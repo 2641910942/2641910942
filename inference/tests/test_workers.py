@@ -92,10 +92,10 @@ class WorkerAccess(unittest.TestCase):
         self.assertFalse(spec.get("ports") or spec.get("gpus") or spec.get("privileged"))
         with live(ThreadingHTTPServer(("127.0.0.1", 0), FakeBackend)) as node:
             node.model, node.events = MODEL, []
-            with live(gateway.server([node.server_port], KEY, 0, worker_key=WORKER)) as api:
-                with tempfile.TemporaryDirectory() as tmp:
-                    path = Path(tmp) / "worker.key"
-                    path.write_text(WORKER)
-                    env = dict(spec["environment"], WORKER_KEY_FILE=str(path), NO_PROXY="127.0.0.1",
-                               OPENAI_BASE_URL=f"http://127.0.0.1:{api.server_port}/v1")
-                    subprocess.run([sys.executable, *spec["command"][1:]], check=True, env=env, timeout=8)
+            with (live(gateway.server([node.server_port], KEY, 0, worker_key=WORKER)) as api,
+                  tempfile.TemporaryDirectory() as tmp):
+                path = Path(tmp) / "worker.key"
+                path.write_text(WORKER)
+                env = dict(spec["environment"], WORKER_KEY_FILE=str(path), NO_PROXY="127.0.0.1",
+                           OPENAI_BASE_URL=f"http://127.0.0.1:{api.server_port}/v1")
+                subprocess.run([sys.executable, *spec["command"][1:]], check=True, env=env, timeout=8)

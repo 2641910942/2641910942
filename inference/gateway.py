@@ -115,8 +115,6 @@ def server(ports, key, listen=8000, limit=32, *, host="127.0.0.1", worker_key=No
             size = int(lengths[0])
             if not 0 < size <= MAX_BYTES:
                 return self._send_json(413, {"error": "invalid request size"})
-            if settings.DRAIN.exists():
-                return self._send_json(503, {"error": "model maintenance"})
             start = time.monotonic()
             ip = self.client_address[0]
             self.status_code = 0
@@ -127,6 +125,9 @@ def server(ports, key, listen=8000, limit=32, *, host="127.0.0.1", worker_key=No
                 traffic.change(ip, "end", self.worker, self.status_code, time.monotonic() - start)
 
         def _admit(self, size):
+            # Count the request before checking maintenance so drain cannot miss it.
+            if settings.DRAIN.exists():
+                return self._send_json(503, {"error": "model maintenance"})
             if not self.worker:
                 return self._chat(size)
             if not worker_tokens.acquire(blocking=False):

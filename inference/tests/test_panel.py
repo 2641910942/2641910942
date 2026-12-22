@@ -80,6 +80,56 @@ class Tuning(unittest.TestCase):
             self.assertEqual(probe.get(api.server_port, "/api/state")[0], 401)
         self.assertIn(b'data-mode="demo"', panel.HTML.read_bytes().split(b"<head>")[0])
 
+    def test_rejected_job_preserves_manual_maintenance(self):
+        s.DRAIN.write_text("manual")
+        req = dict(mode="tp8", source="tp8", config=self.config, before=self.before, at=time.time())
+        s.write_json(s.JOB, req, 0o600)
+        with patch.object(s, "ROOT", self.tmp), patch.object(controller, "deploy") as deploy:
+            controller.main()
+        deploy.assert_not_called()
+        self.assertEqual(s.DRAIN.read_text(), "manual")
+        self.assertFalse(s.JOB.exists())
+        self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
+
+    def test_pause_only_removes_its_own_marker(self):
+        with self.assertRaises(RuntimeError), controller.paused():
+            self.assertTrue(s.DRAIN.exists())
+            raise RuntimeError("start failed")
+        self.assertFalse(s.DRAIN.exists())
+        with controller.paused():
+            s.write_atomic(s.DRAIN, "manual", 0o600)
+        self.assertEqual(s.DRAIN.read_text(), "manual")
+
+    def test_maintenance_rejects_chat_without_leaking_inflight_count(self):
+        s.DRAIN.touch()
+        with (live(ThreadingHTTPServer(("127.0.0.1", 0), FakeBackend)) as node,
+              live(gateway.server([node.server_port], KEY, 0)) as api):
+            node.model, node.events = runtime.MODEL, []
+            conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=3)
+            try:
+                conn.request("POST", "/v1/chat/completions", json.dumps({"model": runtime.MODEL}),
+                             {"Authorization": "Bearer " + KEY})
+                self.assertEqual(conn.getresponse().status, 503)
+            finally:
+                conn.close()
+        self.assertEqual(node.events, [])
+        snap = api.traffic.snapshot("tp8")
+        self.assertEqual(snap["active"], 0)
+        self.assertEqual(snap["peers"][0]["requests"], 1)
+
+    def test_atomic_failure_keeps_original_config_and_no_temp_file(self):
+        s.write_json(s.ACTIVE, self.before)
+        files = set(self.tmp.iterdir())
+        with patch.object(s.os, "replace", side_effect=OSError("write failed")), self.assertRaises(OSError):
+            s.write_json(s.ACTIVE, self.config)
+        self.assertEqual(s.load(), self.before)
+        self.assertEqual(set(self.tmp.iterdir()), files)
+
+    def test_invalid_or_stale_telemetry_is_unavailable(self):
+        for mode, stamp in ((["tp4"], time.time()), ("tp8", time.time() - 30), ("tp8", None)):
+            s.write_json(s.LIVE, dict(mode=mode, time=stamp))
+            self.assertEqual(s.live_gateway(), {})
+
     def test_worker_cgroup_checks(self):
         with patch.object(s, "CONFIG", self.tmp), patch.object(controller, "CGROUP", self.tmp), \
                 patch.object(controller, "run"):
@@ -110,7 +160,8 @@ class Tuning(unittest.TestCase):
                 patch.object(panel, "host", return_value=dict(total=1536, workers=2)):
             collector.sample()
         self.assertEqual(panel.Collector(db).previous["tokens"], 125)
-        self.assertEqual(len(collector.view(300)["history"]), 1)
+        point, = collector.view(300)["history"]
+        self.assertEqual(point[-1], 125)
         with live(panel.server(collector, KEY, 0)) as api:
             port = api.server_port
             self.assertEqual(probe.get(port, "/api/state")[0], 401)
@@ -125,8 +176,13 @@ class Tuning(unittest.TestCase):
                 finally:
                     conn.close()
             self.assertEqual(post(self.config, "bad"), 401)
+            self.assertEqual(post(self.before), 400)
+            self.assertEqual(post(dict(self.before, tp4=dict(self.before["tp4"], cache=352))), 400)
             self.assertEqual(post(dict(self.before, ram=128)), 400)
             self.assertEqual(post(dict(self.before, jobs=-1)), 400)
+            s.DRAIN.touch()
+            self.assertEqual(post(self.config), 409)
+            s.DRAIN.unlink()
             self.assertFalse(s.JOB.exists())
             self.assertEqual(post(self.config), 202)
             self.assertEqual(post(self.config), 409)
@@ -141,9 +197,9 @@ class Tuning(unittest.TestCase):
             controller.apply(req)
             self.assertEqual(s.load(), self.before)
             self.assertEqual(start.call_count, 2)
-            self.assertEqual(panel.read_json(s.RESULT)["status"], "failed")
+            self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
             controller.apply(req)
             self.assertEqual(s.load(), self.config)
-            self.assertEqual(panel.read_json(s.RESULT)["status"], "ok")
+            self.assertEqual(s.read_json(s.RESULT)["status"], "ok")
             with self.assertRaises(ValueError):
                 controller.apply(req)

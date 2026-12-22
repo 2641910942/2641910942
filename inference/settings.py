@@ -1,8 +1,11 @@
 """Settings shared by the API, runtime and the isolated administration service."""
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
+import time
 
 ROOT = Path("/srv/hf")
 CONFIG = ROOT / "config"
@@ -12,6 +15,11 @@ QUEUE = ROOT / "panel"
 JOB = QUEUE / "request.json"
 RESULT = CONFIG / "result.json"
 DRAIN = CONFIG / "drain"
+CGROUP = Path("/sys/fs/cgroup/hfworkers.slice")
+GIB = 1 << 30
+PORTS = {"tp4": (30001, 30002), "tp8": (30000,)}
+HEADROOM = {"tp4": 256, "tp8": 192}
+
 DEFAULT = {
     "tp8": {"cache": 1024, "reserve": 4.5, "policy": "balanced"},
     "tp4": {"cache": 384, "reserve": 2, "policy": "balanced"},
@@ -19,13 +27,54 @@ DEFAULT = {
 }
 
 
-def write_json(path, obj, perm=0o640):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
-        json.dump(obj, f, ensure_ascii=False, allow_nan=False)
-        f.flush()
-        os.fsync(f.fileno())
-        os.fchmod(f.fileno(), perm)
-    os.replace(f.name, path)
+def host():
+    mem = {k: round(int(v) / 2**20, 1) for k, v in re.findall(
+        r"^(MemTotal|MemAvailable):\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)}
+    worker = CGROUP / "memory.current"
+    try:
+        used = round(int(worker.read_text()) / GIB, 2)
+    except (OSError, ValueError):
+        used = None
+    return dict(total=mem["MemTotal"], free=mem["MemAvailable"], workers=used)
+
+
+def read_json(path):
+    """Missing or incomplete telemetry is unavailable. Configuration errors must propagate."""
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def live_gateway():
+    data = read_json(LIVE)
+    stamp = data.get("time")
+    if type(stamp) not in (float, int) or not abs(time.time() - stamp) <= 6:
+        return {}
+    mode = data.get("mode")
+    return data if isinstance(mode, str) and mode in PORTS else {}
+
+
+def write_atomic(path, text, perm, *, owner=None, durable=True):
+    """Prepare permissions before publishing a complete file in the same directory."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as tmp:
+        try:
+            tmp.write(text)
+            tmp.flush()
+            if owner is not None:
+                os.fchown(tmp.fileno(), owner.st_uid, owner.st_gid)
+            os.fchmod(tmp.fileno(), perm)
+            if durable:
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        except BaseException:
+            Path(tmp.name).unlink(missing_ok=True)
+            raise
+
+
+def write_json(path, obj, perm=0o640, *, durable=True):
+    write_atomic(path, json.dumps(obj, ensure_ascii=False, allow_nan=False), perm, durable=durable)
 
 
 def validate(cfg):
@@ -57,4 +106,16 @@ def budget(mode, cfg, total=1536):
 
 
 def load():
-    return validate(json.loads(ACTIVE.read_text())) if ACTIVE.exists() else json.loads(json.dumps(DEFAULT))
+    return validate(json.loads(ACTIVE.read_text())) if ACTIVE.exists() else deepcopy(DEFAULT)
+
+
+def check_budget(mode, cfg, total):
+    if budget(mode, cfg, total) < HEADROOM[mode]:
+        raise ValueError(f"主机内存不足，需预留 {HEADROOM[mode]} GiB")
+
+
+def check_change(source, target, old, new):
+    if source == target and old == new:
+        raise ValueError("配置没有变化")
+    if any(old[m] != new[m] for m in PORTS if m != target):
+        raise ValueError("只允许编辑目标模式")

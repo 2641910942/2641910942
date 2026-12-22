@@ -1,4 +1,5 @@
 """Privileged one-shot. Only allowlisted values and fixed commands may reach systemd."""
+from contextlib import contextmanager, nullcontext
 import fcntl
 import json
 import os
@@ -9,10 +10,7 @@ import time
 
 import access
 import settings as s
-from panel import host, read_json
-from runtime import GIB, PORTS
-
-CGROUP = Path("/sys/fs/cgroup/hfworkers.slice")
+from settings import CGROUP, GIB, PORTS, host
 
 
 def run(*args):
@@ -35,39 +33,48 @@ def check(mode, wait=False):
 
 def workers(cfg):
     # Persist the drop-in under /srv/hf. Do not edit the vendor unit or Docker daemon.
-    body = ("[Slice]\nCPUQuota=%d%%\nMemoryHigh=%dM\nMemoryMax=%dG\nMemorySwapMax=0\n"
-            % (cfg["cpu"] * 100, cfg["ram"] * 768, cfg["ram"]))
-    file = s.CONFIG / "workers.conf"
-    temp = file.with_suffix(".tmp")
-    temp.write_text(body)
-    temp.replace(file)
+    quota_pct, ram = cfg["cpu"] * 100, cfg["ram"]
+    high_mib = ram * 768  # throttle at 75% of MemoryMax
+    body = (f"[Slice]\nCPUQuota={quota_pct}%\nMemoryHigh={high_mib}M\n"
+            f"MemoryMax={ram}G\nMemorySwapMax=0\n")
+    s.write_atomic(s.CONFIG / "workers.conf", body, 0o600)
     run("systemctl", "daemon-reload")
     run("systemctl", "start", "hfworkers.slice")
     quota, period = (CGROUP / "cpu.max").read_text().split()
     if (quota == "max" or int(quota) != int(period) * cfg["cpu"]
-            or int((CGROUP / "memory.max").read_text()) != cfg["ram"] * GIB
-            or int((CGROUP / "memory.high").read_text()) != cfg["ram"] * 768 * 2**20
+            or int((CGROUP / "memory.max").read_text()) != ram * GIB
+            or int((CGROUP / "memory.high").read_text()) != high_mib * 2**20
             or (CGROUP / "memory.swap.max").read_text().strip() != "0"):
         raise RuntimeError("资源组实际配额与申请值不同")
 
 
+@contextmanager
+def paused():
+    # The marker may belong to a manual maintenance window. Never take it over.
+    with s.DRAIN.open("x") as marker:
+        try:
+            yield
+        finally:
+            if s.DRAIN.exists() and os.path.samestat(s.DRAIN.stat(), os.fstat(marker.fileno())):
+                s.DRAIN.unlink()
+
+
 def drain(mode):
-    s.DRAIN.touch()
     started = time.time()
     for _ in range(90):
         time.sleep(1)
-        live = read_json(s.LIVE)
-        if (live.get("mode") == mode and live.get("time", 0) >= started + 1
-                and time.time() - live["time"] < 4 and live.get("active") == 0):
+        live = s.live_gateway()
+        if live.get("mode") == mode and live["time"] >= started + 1 and live.get("active") == 0:
             return
     raise RuntimeError("等待在途请求结束超时")
 
 
+def units(mode, full):
+    return ([f"hf-engine@{mode}"] if full else []) + [f"hf-api@{mode}"]
+
+
 def stop(mode, full):
-    units = [f"hf-api@{mode}"]
-    if full:
-        units.append(f"hf-engine@{mode}")
-    run("systemctl", "stop", *units)
+    run("systemctl", "stop", *units(mode, full))
 
 
 def verify_launch(mode, cfg, proc=Path("/proc")):
@@ -95,12 +102,11 @@ def verify_launch(mode, cfg, proc=Path("/proc")):
 
 def start(mode, full=True):
     started = time.time()
-    units = ([f"hf-engine@{mode}"] if full else []) + [f"hf-api@{mode}"]
-    run("systemctl", "start", *units)
+    run("systemctl", "start", *units(mode, full))
     cfg = s.load()
     identity = access.identity(access.load(), access.KEY.read_text().strip())
     for _ in range(30):
-        live = read_json(s.LIVE)
+        live = s.live_gateway()
         if (live.get("since", 0) >= started and live.get("mode") == mode
                 and live.get("access") == identity and live.get("jobs") == cfg["jobs"]):
             break
@@ -110,19 +116,55 @@ def start(mode, full=True):
     check(mode, wait=True)
     if full:
         verify_launch(mode, cfg)
-    s.DRAIN.unlink(missing_ok=True)
-    check(mode)
 
 
-def apply_access(req):
+def deploy(source, target, save, restore, *, restart, full, success):
+    """Use the same drain, verification and rollback sequence for model and API changes."""
+    if restart:
+        if full:
+            artifact(target)
+        check(source)
+        result("running", "暂停接入，等待在途请求结束")
+    guard = paused if restart else nullcontext
+    changed = False
+    try:
+        with guard():
+            if restart:
+                drain(source)
+            changed = True
+            if restart:
+                stop(source, full)
+            save()
+            if restart:
+                result("running", "正在验证进程、网关与流式推理")
+                start(target, full)
+        if restart:
+            check(target)
+    except Exception:
+        if not changed:
+            raise
+        result("running", "应用失败，正在恢复原配置")
+        with guard():
+            try:
+                if restart:
+                    stop(target, full)
+            finally:
+                restore()
+            if restart:
+                start(source, full)
+        if restart:
+            check(source)
+        result("failed", "应用失败，已恢复原配置并通过检查")
+        return
+    result("ok", success)
+
+
+def apply_access(req, live):
     mode = req["source"]
-    live = read_json(s.LIVE)
     old = access.load()
     previous = access.validate_key(access.KEY.read_text().strip())
-    if (mode not in PORTS or abs(time.time() - req["at"]) > 60 or live.get("mode") != mode
-            or abs(time.time() - live["time"]) > 6 or access.snapshot(live) != req["before"]
-            or live.get("access") != access.identity(old, previous)):
-        raise ValueError("网关状态已变化或请求过期")
+    if access.snapshot(live) != req["before"] or live.get("access") != access.identity(old, previous):
+        raise ValueError("网关状态已变化")
     if req["action"] == "test":
         result("running", "正在检查当前网关的模型、鉴权与流式响应")
         check(mode)
@@ -137,55 +179,40 @@ def apply_access(req):
             other = access.KEY.with_name(name)
             if other.exists() and other.read_text().strip() == secret:
                 raise ValueError("主 API Key 不可复用管理或员工密钥")
+    access.check_binding(old, new, req.get("allowLan"))
     rebind = new["base"] != old["base"]
-    if rebind:
-        host, _ = access.check_local(new["base"], free=True)
-        if host != "127.0.0.1" and req.get("allowLan") is not True:
-            raise ValueError("需确认内网访问")
     if not (rotate or rebind):
         s.write_json(access.FILE, new, 0o644)
         result("ok", "已保存客户端地址，未改动监听或反向代理")
         return
-    result("running", "检查原网关并等待在途请求结束")
-    check(mode)
-    drain(mode)
-    try:
-        stop(mode, False)
+
+    def save(binding, key):
         if rotate:
-            access.replace_key(secret)
-        s.write_json(access.FILE, new, 0o644)
-        result("running", "正在核对新监听地址、密钥指纹和流式响应")
-        start(mode, full=False)
-    except Exception:
-        result("running", "正在恢复原网关地址和密钥")
-        try:
-            stop(mode, False)
-        finally:
-            if rotate:
-                access.replace_key(previous)
-            s.write_json(access.FILE, old, 0o644)
-        start(mode, full=False)
-        result("failed", "网关变更失败，已恢复原地址和密钥并通过检查")
-        return
-    result("ok", "主机已生效 · 网关地址、密钥指纹、鉴权与 SSE 均已验证")
+            access.replace_key(key)
+        s.write_json(access.FILE, binding, 0o644)
+
+    deploy(mode, mode, lambda: save(new, secret), lambda: save(old, previous),
+           restart=True, full=False, success="主机已生效 · 网关地址、密钥指纹、鉴权与 SSE 均已验证")
 
 
 def apply(req):
-    if req.get("action") in ("test", "access"):
-        return apply_access(req)
-    old, cfg = s.load(), s.validate(req["config"])
-    source, target = req["source"], req["mode"]
-    if source not in PORTS or target not in PORTS or old != req["before"] or abs(time.time() - req["at"]) > 60:
+    source = req["source"]
+    live = s.live_gateway()
+    if source not in PORTS or live.get("mode") != source or not abs(time.time() - req["at"]) <= 60:
         raise ValueError("请求无效或已过期")
-    live = read_json(s.LIVE)
-    if live.get("mode") != source or time.time() - live["time"] > 6:
-        raise ValueError("当前实例状态已变化")
-    other = "tp4" if target == "tp8" else "tp8"
-    if old[other] != cfg[other]:
-        raise ValueError("只允许编辑目标模式")
+    if s.DRAIN.exists():
+        raise ValueError("已有维护任务暂停接入")
+    if req.get("action") in ("test", "access"):
+        return apply_access(req, live)
+    if "action" in req:
+        raise ValueError("未知操作")
+
+    old, cfg, target = s.load(), req["config"], req["mode"]
+    if old != req["before"]:
+        raise ValueError("原配置已修改")
     mem = host()
-    if s.budget(target, cfg, mem["total"]) < (192 if target == "tp8" else 256):
-        raise ValueError("内存不足")
+    s.check_budget(target, cfg, mem["total"])
+    s.check_change(source, target, old, cfg)
     if cfg["ram"] < old["ram"] and (mem["workers"] is None or mem["workers"] + 2 > cfg["ram"]):
         raise ValueError("请先确认容器实际用量，降额后需留出 2 GiB")
     full = source != target or cfg[target] != old[target]
@@ -193,52 +220,34 @@ def apply(req):
     limits = cfg["ram"] != old["ram"] or cfg["cpu"] != old["cpu"]
     if limits and not Path("/etc/systemd/system/hfworkers.slice").is_file():
         raise ValueError("请先安装数字员工资源组")
-    result("running", "正在检查核心与推理服务")
-    if restart:
-        artifact(target)
-        check(source)
-        result("running", "暂停接入，等待请求结束")
-        drain(source)
-    try:
-        if restart:
-            stop(source, full)
-        s.write_json(s.ACTIVE, cfg, 0o644)
+
+    def save(config):
+        s.write_json(s.ACTIVE, config, 0o644)
         if limits:
-            workers(cfg)
-        if restart:
-            result("running", "正在启动服务与验证推理")
-            start(target, full)
-    except Exception:
-        result("running", "应用失败，正在恢复原配置")
-        try:
-            if restart:
-                stop(target, full)
-        finally:
-            s.write_json(s.ACTIVE, old, 0o644)
-        try:
-            if limits:
-                workers(old)
-        finally:
-            if restart:
-                start(source, full)
-        result("failed", "应用失败，已恢复原配置并通过检查")
-        return
-    result("ok", "主机已生效 · " + ("引擎启动参数、网关与 SSE 已验证" if full else
-            "网关并发和 SSE 已验证" if restart else "已核对员工资源组实际配额"))
+            workers(config)
+
+    checks = []
+    if full:
+        checks.append("引擎启动参数")
+    if restart:
+        checks.append("网关并发和 SSE")
+    if limits:
+        checks.append("员工资源组实际配额")
+    result("running", "正在检查配置与服务")
+    deploy(source, target, lambda: save(cfg), lambda: save(old), restart=restart, full=full,
+           success="主机已生效 · 已验证" + "、".join(checks))
 
 
 def main():
     try:
         with (s.ROOT / "control.lock").open("a") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            try:
-                fd = os.open(s.JOB, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(fd, "rb") as job:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
-                        raise ValueError("无效文件")
-                    apply(json.loads(job.read(4097)))
-            finally:
-                s.DRAIN.unlink(missing_ok=True)
+            fd = os.open(s.JOB, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as job:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+                    raise ValueError("无效文件")
+                apply(json.loads(job.read(4096)))
     except (ValueError, KeyError, TypeError):
         result("failed", "参数检查未通过，请检查当前配置、密钥是否重复及资源余量")
     except Exception as exc:

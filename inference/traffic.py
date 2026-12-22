@@ -49,7 +49,7 @@ class Traffic:
     def record(self, mode):
         while True:
             try:
-                settings.write_json(settings.LIVE, self.snapshot(mode))
+                settings.write_json(settings.LIVE, self.snapshot(mode), durable=False)
             except OSError as exc:
                 print("telemetry:", exc, flush=True)
             time.sleep(1)

@@ -61,14 +61,13 @@ class Planning(unittest.TestCase):
                 rt.plan(mode, group(cards()), [(768, 520), (768, 760)])
 
     def test_lock(self):
-        with tempfile.TemporaryDirectory() as home, patch.object(rt, "ROOT", Path(home)):
-            with rt.lock(), self.assertRaises(BlockingIOError), rt.lock():
-                self.fail()
+        with (tempfile.TemporaryDirectory() as home, patch.object(rt, "ROOT", Path(home)),
+              rt.lock(), self.assertRaises(BlockingIOError), rt.lock()):
+            self.fail()
 
     def test_exit_of_peer(self):
-        with patch.object(rt.signal, "signal"):
-            with self.assertRaises(RuntimeError):
-                rt.supervise([["sleep", "30"], ["true"]])
+        with patch.object(rt.signal, "signal"), self.assertRaises(RuntimeError):
+            rt.supervise([["sleep", "30"], ["true"]])
 
     def test_refuse_bad_receipt(self):
         with tempfile.TemporaryDirectory() as home, patch.object(rt, "ROOT", Path(home)):

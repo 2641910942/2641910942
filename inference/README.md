@@ -1,16 +1,99 @@
-# 8 × RTX PRO 6000D · DeepSeek-V4.1-Flash-1214
+# 1214 单机推理 · Agent 接手手册
 
-Ubuntu Server 24.04 LTS（x86_64）专用。单机推理，提供带密钥的 OpenAI 兼容 Chat Completions API。入口只接受 `DeepSeek-V4.1-Flash-1214`。两套服务共用一份原始权重，各自导出独立核心，互斥使用八张卡。
+仅部署 `DeepSeek-V4.1-Flash-1214`。目标机为 Ubuntu Server 24.04 LTS、双路 EPYC 9755、1536 GiB 内存和 8 张 RTX PRO 6000D。两种模式共享原始权重，各有独立导出核心，同一时刻运行一种模式。
 
-**[浅色模拟看板](dashboard/README.md) · [下载后免密打开](dashboard/index.html) · [参数截图](dashboard/settings.png) · [API 接入截图](dashboard/access.png)**
+**接手顺序**　先读 [维护约定](AGENTS.md)，核对 [已知风险与审查范围](REVIEW.md)，再按下表选择入口。除特殊说明外，命令均在 `inference/` 执行。真机目录为 `/srv/hf/app/inference`，项目数据根为 `/srv/hf`。
 
-[![1214 推理控制台模拟数据](dashboard/preview.png)](dashboard/README.md)
+| 收到的任务 | 从哪里开始 | 如何确认完成 |
+|---|---|---|
+| 查看看板 | 下载 [index.html](dashboard/index.html)，免密打开 | 页面显示“模拟数据”，刷新后恢复默认值 |
+| 审查或改代码 | [离线检查](#离线检查)和[代码入口](#代码入口) | 两套配方和回归测试通过，说明未覆盖的真机行为 |
+| 新机部署 | [真机只读检查](#真机只读检查) → [上架手册](RUNBOOK.md) 第 1–5 节 | 权重与核心通过校验，正确鉴权和 SSE 均通过 |
+| 已有服务的调参、改地址或换 Key | [看板与 API 手册](dashboard/README.md) | 核对操作结果、当前入口和一次实际客户端请求 |
+| 选择 TP8 或双 TP4 | [基准与验收](RUNBOOK.md#6-用同一台机器选模式) | 同机同负载测冷暖、并发、p95 和稳定性，保留脱敏结果 |
+| 失败恢复 | [维护与恢复](#维护与恢复) | 旧配置可读，原模式和鉴权探测恢复，确认没有残留维护任务 |
 
-“API 接入”页可修改主机监听地址、设置或生成主 API Key、测试当前网关并复制客户端示例。仅修改客户端 HTTPS 别名时不改网关。详见 [接入与验证](dashboard/README.md#设置-api-地址和-key)。
+## 离线检查
 
-在“模型参数”页调节模式、主机 KV 前缀缓存、显存预留、调度和 Docker 员工配额。真机通过本地管理端口 8787 和独立密钥登录。主机缓存上限 1 TiB，GPU KV 另计。数字员工共用 32 GiB、16 个逻辑核的 CPU 时间和 8 路推理并发。默认值可调，配额只约束指定容器组。
+在已检出本仓库的开发环境使用 Python 3.12。只初始化固定的 `upstream` 子模块，保留本地修改。权重目录仅记录版本，分片由真机脚本下载，切勿递归拉取全部子模块。
 
-**建议先测 TP8，保留双 TP4 做对照。** 当前按私有 API、编程和长上下文场景设计。TP8 适合优先测试单会话延迟、长输入与缓存复用，双 TP4 适合优先测试大量独立会话。最终选择取决于这台机器的 P2P 通信和真实请求分布。真机上架前没有实测冠军，也没有可承诺的吞吐数字。
+```bash
+git submodule update --init upstream
+./start-tp8.sh --plan
+./start-tp4.sh --plan
+python3.12 -B -m unittest discover -s tests -v
+```
+
+计划应显示相同的 1214 名称和 1 个 TP8 或 2 个 TP4 实例。首次校验配方时需要访问 GitHub 拉取固定源码。以下命令使用开发机缓存，跳过大体积 CUDA 子模块，不启动 GPU 服务。已有缓存与固定版本不符时先检查改动，再换空目录。
+
+```bash
+src="${XDG_CACHE_HOME:-$HOME/.cache}/hf-1214/src"
+python3.12 -B sources.py "$src" --audit-only
+python3.12 -B prepare.py validate tp8 --src "$src"
+python3.12 -B prepare.py validate tp4 --src "$src"
+```
+
+两条校验都应返回 `deepseek-ai/DeepSeek-V4.1-Flash-1214` 与 [固定提交](weights/README.md)，并分别显示 32、16 路单实例并发。已安装 Playwright 和 Chromium 时运行 `python3.12 -B tests/ui_check.py`。更多静态检查和上游测试见 [复测命令](REVIEW.md#可重复检查和边界)。测试中的网关使用临时端口，模型、systemd 和显卡由测试环境模拟。
+
+## 真机只读检查
+
+先核对授权连接和目标主机。下列命令只读，适用于首次上架或接管已有实例。未安装服务时某些命令可能没有输出。
+
+```bash
+cat /etc/os-release
+mountpoint /srv/hf && findmnt /srv/hf && df -h /srv/hf
+lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS,MODEL
+numactl --hardware
+nvidia-smi -L
+nvidia-smi topo -m
+nvidia-smi --query-compute-apps=pid,used_memory --format=csv
+systemctl list-units --all 'hf-*' 'hfworkers.slice'
+ss -ltn
+```
+
+1. 未确认数据盘已正确挂载，或主机已有任务时，先查明情况。不要在系统盘创建第二份模型、清盘、重置 Git 或抢占 GPU。
+2. **新机**按 [上架手册](RUNBOOK.md) 顺序核验拓扑与驱动、准备账号和目录、构建、下载校验、空机导出，再启动与探测。专用 [Docker 员工](dashboard/README.md#接入-docker-数字员工) 在首次启动网关前配置。若没有跨组 P2P，先验证本地四卡组，不强行开启 P2P。
+3. **已有服务**先核对实际提交、服务状态、已导出的核心和现有配置。保留权限与可恢复备份。只执行当前任务需要的步骤。停生产、改驱动或公开端口前按 [维护约定](AGENTS.md) 核对授权。
+
+## 运行和验收
+
+在完成安装和导出、GPU 空闲且没有运行中实例时，优先验证 TP8。已有服务只执行对应的状态检查与已授权的探测。探测会产生真实推理请求。
+
+```bash
+cd /srv/hf/app/inference
+sudo ./start-tp8.sh --start
+sudo ./start-tp8.sh --status
+sudo -u hf-api python3 -B probe.py tp8
+```
+
+- 默认 API 为 `http://127.0.0.1:8000/v1`，管理端口为 8787。三份凭据用途不同，按 [登录与接入说明](dashboard/README.md) 建 SSH 隧道，禁止把密钥写入聊天、命令参数、截图和仓库。
+- “已提交”只表示入队。变更后等待主机验证，检查实际监听、模型列表、未授权访问返回 401 和流式结束标志。HTTPS 别名只用于客户端示例，反向代理需要单独验收。
+- 通过观察期再决定开机模式。汇报中注明提交、验收时间、所选模式与理由、负载、实测数据、回退版本、未通过项和下一步。报告放在 `/srv/hf/results/`，不要把模拟指标用于容量承诺。
+
+## 维护与恢复
+
+| 场景 | 处理方法 |
+|---|---|
+| 切换模式 | 在已授权的维护窗口确认另一份核心可用。命令行切换前先暂停新任务并排空请求，按目标模式选择 `sudo ./start-tp4.sh --switch` 或 `sudo ./start-tp8.sh --switch` |
+| 停止服务 | 仅对当前运行模式使用对应脚本的 `--stop`。切换、停止或重启引擎会清空运行缓存 |
+| 变更失败 | 先读 `/srv/hf/config/result.json`、`/srv/hf/logs/` 和 `journalctl -u hf-tune.service`，确认实际运行模式。按 [故障恢复](RUNBOOK.md#7-运行和恢复) 复核原服务和核心，重新执行对应探针 |
+| 维护标记残留 | 核对 `hf-tune.path`、`hf-tune.service` 和 `/srv/hf/config/drain` 的来源。先确认没有维护任务，再按 [面板恢复步骤](dashboard/README.md#改参数和恢复) 处理 |
+
+`--start` 不主动关闭另一模式。命令行切换失败时会尝试恢复原模式，退出码 1 表示切换失败，2 可能表示恢复也失败。首次启动没有回滚对象。切换不会修改开机选择。
+
+## 代码入口
+
+| 修改方向 | 文件 |
+|---|---|
+| 固定源码、权重和导出 | [sources.py](sources.py)、[prepare.py](prepare.py)、[权重说明](weights/README.md) |
+| 硬件检查、内存预算和运行 | [runtime.py](runtime.py)、[settings.py](settings.py)、[ops/control.sh](ops/control.sh) |
+| 接入地址、鉴权与流式探测 | [access.py](access.py)、[gateway.py](gateway.py)、[probe.py](probe.py) |
+| 指标、交互与主机控制 | [traffic.py](traffic.py)、[panel.py](panel.py)、[dashboard/index.html](dashboard/index.html)、[apply_settings.py](apply_settings.py) |
+| 服务和容器 | [ops](ops)、[workers](workers)、[回归测试](tests) |
+
+## 机器预算与模式选择
+
+默认员工组共享 32 GiB 内存、16 个逻辑核的 CPU 时间和 8 路推理并发。以下余量基于 1536 GiB 名义容量，实际以每个 NUMA 节点的可用内存和压力测试为准。
 
 | 项目 | [TP8](start-tp8.sh) | [双 TP4](start-tp4.sh) |
 |---|---|---|
@@ -25,31 +108,6 @@ Ubuntu Server 24.04 LTS（x86_64）专用。单机推理，提供带密钥的 Op
 | DSpark 草稿数、验证预算 | 7、160 | 7、每组 80 |
 | 主要成本 | 每层集合通信要跨更多卡 | 重复加载权重，缓存要保持路由亲和 |
 
-[上架手册](RUNBOOK.md) · [代码审查与性能证据](REVIEW.md) · [权重说明](weights/README.md) · [版本和补丁](sources.py) · [离线测试](tests/test_stack.py)
+[![1214 推理控制台模拟数据](dashboard/preview.png)](dashboard/README.md)
 
-## 先看计划
-
-在本目录执行。需要 Git 子模块和 Python 3.12。默认不启动服务。
-
-```bash
-git submodule update --init upstream
-./start-tp8.sh --plan
-./start-tp4.sh --plan
-python3.12 -B -m unittest discover -s tests -v
-```
-
-## 已完成安装和导出后
-
-```bash
-cd /srv/hf/app/inference
-sudo ./start-tp8.sh --start
-sudo ./start-tp8.sh --status
-# 确保已停止新请求并排空在途请求，且另一份核心已导出
-sudo ./start-tp4.sh --switch
-sudo ./start-tp8.sh --switch
-sudo ./start-tp8.sh --stop
-```
-
-`--start` 不主动关另一种模式。`--switch` 会先检查目标核心记录和密钥，并检查原服务的真实推理，再停原服务。目标启动或探测失败时清理目标，尝试重启原服务并验证，退出码 1 表示切换失败，2 可能表示回滚也失败，查看终端和日志。首次启动没有回滚对象。恢复范围只包含服务模式，模型始终是 1214。切换存在停机窗口，不接续请求和 KV 缓存，不改变开机选择。断电、管理进程被杀、系统服务管理器故障等情况需要人工确认状态。
-
-数据根目录为 `/srv/hf`。未把服务器报价单、登录资料、密钥、权重文件或编译产物放入 Git。权重使用固定 Hugging Face Git 引用，实际下载由实机脚本负责。上游工程以固定子模块引入，保留原始作者、历史和授权边界。日常操作使用本目录入口。
+[看板手册](dashboard/README.md) · [参数截图](dashboard/settings.png) · [API 接入截图](dashboard/access.png)

@@ -15,6 +15,7 @@ import time
 from contextlib import contextmanager
 
 import settings
+from settings import GIB, PORTS
 from sources import UP, ENGINE, RECIPES, FLASH, PIN
 
 sys.path.insert(0, str(UP))
@@ -24,8 +25,6 @@ ROOT = Path("/srv/hf/data")
 FLARE = ROOT / "src/engine/flare-cli/target/release/flare"
 MODEL = "DeepSeek-V4.1-Flash-1214"
 REVISION = "8108c1f477ea07125394e8be834696f6f9b13cfe"
-PORTS = {"tp4": (30001, 30002), "tp8": (30000,)}
-GIB = 1 << 30
 
 
 def require(test, message):
@@ -89,9 +88,8 @@ def inventory():
 def plan(mode, groups, memory, config=None):
     cfg = settings.DEFAULT if config is None else config
     nominal = 2 * min(m[0] for m in memory)
-    margin = 192 if mode == "tp8" else 256
-    require(settings.budget(mode, cfg, nominal) >= margin,
-            f"Insufficient nominal RAM after Docker allowance (minimum {margin} GiB)")
+    settings.check_budget(mode, cfg, nominal)
+    margin = settings.HEADROOM[mode]
     tune = cfg[mode]
     options = dict(prefix_cache_memory_gib=tune["cache"], gpu_memory_reserve_gib=tune["reserve"],
                    scheduler_policy=tune["policy"])
@@ -100,10 +98,9 @@ def plan(mode, groups, memory, config=None):
     if mode == "tp4":
         require(all(len(g.split(",")) == 4 for g in groups), "TP4 requires four local cards per node")
         return build_tf500_pair(gpus_a=groups[0], gpus_b=groups[1], socket_ram_gib=ram,
-                                min_socket_headroom_gib=128, **options)
-    require(mode == "tp8", "unknown mode")
+                                min_socket_headroom_gib=margin // 2, **options)
     return (build_tp8_instance(gpus=",".join(filter(None, groups)), host_ram_gib=2 * ram,
-                               min_host_headroom_gib=192, max_concurrency=32, mtp_token_budget=160, **options),)
+                               min_host_headroom_gib=margin, max_concurrency=32, mtp_token_budget=160, **options),)
 
 
 def commands(mode, instances):
@@ -178,7 +175,7 @@ def main():
     else:
         instances = plan(mode, *inventory(), cfg)
     cmds = commands(mode, instances)
-    for i, cmd in zip(instances, cmds):
+    for i, cmd in zip(instances, cmds, strict=True):
         print(f"planned {i.planned_ram_gib} GiB, remaining {i.projected_free_ram_gib} GiB")
         print(shlex.join(cmd), flush=True)
     if args.action == "peers":
