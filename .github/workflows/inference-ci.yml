@@ -1,0 +1,97 @@
+name: Inference CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: inference
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  HF_HUB_OFFLINE: '1'
+
+jobs:
+  regression:
+    name: Gateway, workers and launch plans
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Check shell syntax and Compose configuration
+        run: |
+          for script in *.sh ops/*.sh workers/*.sh; do
+            bash -n "$script"
+          done
+          HF_API_GID=12345 docker compose -f workers/compose.yaml config --quiet
+      - name: Run offline regression tests
+        run: python -m unittest discover -s tests -v
+      - name: Preview both deployment modes
+        run: |
+          ./start-tp4.sh --plan
+          for capacity in 32 48 64; do
+            ./start-tp8.sh --plan "$capacity"
+          done
+
+  recipes:
+    name: Pinned upstream and 1214 recipes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      # Fetch only the pinned source. Never initialize the model weights.
+      - name: Check out upstream code and install the test runner
+        run: |
+          git submodule update --init --depth 1 -- upstream
+          python -m pip install pytest==9.2.0
+      - name: Run upstream tests
+        run: python -m pytest -p no:cacheprovider -q upstream/tests
+      - name: Verify source patches and resolve TP4 and TP8 parameters
+        run: |
+          src="$RUNNER_TEMP/hf-1214/src"
+          python sources.py "$src" --audit-only
+          export PYTHONPATH="$PWD/upstream"
+          python prepare.py validate tp4 --src "$src"
+          for capacity in 32 48 64; do
+            python prepare.py validate tp8 --capacity "$capacity" --src "$src"
+          done
+
+  dashboard:
+    name: Dashboard in Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install browser test dependencies
+        run: |
+          python -m pip install playwright==1.56.0
+          python -m playwright install --with-deps --only-shell chromium
+      - name: Test desktop, mobile, login and settings with local fixtures
+        run: python tests/ui_check.py
