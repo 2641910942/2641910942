@@ -8,3 +8,9 @@ __pycache__/
 *.keys.json
 *.safetensors
 results/
+*.py[cod]
+.DS_Store
+*.sqlite
+*.sqlite-*
+models.json
+models.next.json

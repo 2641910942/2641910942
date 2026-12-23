@@ -56,6 +56,34 @@ class Catalog(unittest.TestCase):
         self.path = self.root / "models.json"
         self.item = dict(key="alpha", model="test/alpha", port=8200)
 
+    def test_default_and_documented_example(self):
+        with patch.object(s, "QUEUE", self.root), patch.object(models, "FILE", self.path):
+            native, observers = panel.collectors(self.root, KEY)
+            self.assertEqual(native.db, self.root / "history.sqlite")
+            self.assertEqual(observers, [])
+            self.path.write_text(panel.HTML.with_name("models.example.json").read_text())
+            native, observers = panel.collectors(self.root, KEY)
+            self.assertEqual([o.target.metrics for o in observers], ["vllm", "none"])
+            self.assertTrue(all(o.machine is native for o in observers))
+            self.assertIsNone(observers[1].db)
+            self.assertFalse((self.root / observers[1].target.history).exists())
+
+    def test_missing_credential_is_local_to_one_service(self):
+        items = [dict(self.item, credential=True), dict(self.item, key="beta", port=8300)]
+        self.path.write_text(json.dumps(dict(native=False, models=items)))
+        with patch.object(s, "QUEUE", self.root), patch.object(models, "FILE", self.path), \
+                patch.object(panel, "host", return_value=dict(total=1536)), patch.object(panel, "gpus", return_value=[]), \
+                patch.object(models, "probe", return_value=(True, "OK", {})) as check:
+            native, (first, second) = panel.collectors(self.root, KEY)
+            self.assertIsNone(native)
+            first.sample()
+            second.sample()
+            check.assert_called_once_with(second.target, {})
+            self.assertIn("凭据", first.view(300)["note"])
+            self.assertTrue(second.view(300)["online"])
+            self.assertEqual(second.view(300)["history"], [])
+            self.assertFalse(list(self.root.glob("*.sqlite")))
+
     def test_validate_and_separate_histories(self):
         self.path.write_text(json.dumps(dict(native=False, models=[self.item])))
         native, (item,) = models.load(self.path)

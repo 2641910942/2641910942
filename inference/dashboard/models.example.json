@@ -1,0 +1,17 @@
+{
+  "native": true,
+  "models": [
+    {
+      "key": "chat",
+      "model": "example/chat-32b",
+      "port": 8200,
+      "metrics": "vllm"
+    },
+    {
+      "key": "assistant",
+      "model": "example/assistant",
+      "port": 8300,
+      "metrics": "none"
+    }
+  ]
+}

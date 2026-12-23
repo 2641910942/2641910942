@@ -83,6 +83,8 @@ class Collector:
     def __init__(self, db):
         self.db = db
         self.latest = {}
+        if db is None:
+            return
         with closing(sqlite3.connect(db)) as cx, cx:
             cx.execute("CREATE TABLE IF NOT EXISTS history (ts INTEGER PRIMARY KEY, data TEXT NOT NULL)")
             last = cx.execute("SELECT data FROM history ORDER BY ts DESC LIMIT 1").fetchone()
@@ -117,6 +119,8 @@ class Collector:
             time.sleep(max(1, 5 - (time.monotonic() - start)))
 
     def history(self, span, now):
+        if self.db is None:
+            return []
         with closing(sqlite3.connect(self.db)) as cx, cx:
             return cx.execute("""SELECT max(ts), avg(json_extract(data,'$.prefill')),
                 avg(json_extract(data,'$.decode')), avg(json_extract(data,'$.tcp')),
@@ -141,18 +145,23 @@ class Observer(Collector):
     """One private database per deployment. Share only the physical machine sample."""
 
     def __init__(self, directory, target, headers, machine=None):
-        super().__init__(directory / target.history)
+        super().__init__(None if target.metrics == "none" else directory / target.history)
         self.target = target
         self.headers = headers
         self.machine = machine
 
     def sample(self):
-        online, note, counters = panel_models.probe(self.target, self.headers)
-        row = aggregate({self.target.port: counters}, self.previous, int(time.time()))
-        row.update(online=online, note=note)
-        self.save(row)
+        if self.headers is None:
+            online, note, counters = False, "请检查该模型的独立凭据", {}
+        else:
+            online, note, counters = panel_models.probe(self.target, self.headers)
+        now = int(time.time())
+        row = dict(time=now, online=online, note=note)
+        if self.db is not None:
+            row.update(aggregate({self.target.port: counters}, self.previous, now))
+            self.save(row)
         if self.machine is None:
-            row.update(gpus=gpus(), host=host())
+            row = dict(row, gpus=gpus(), host=host())
         self.latest = row
 
     def view(self, span):
@@ -254,7 +263,7 @@ def server(collector, key, port=8787, *, extra=()):
                 length = int(lengths[0])
                 if not 1 <= length <= 4096:
                     raise ValueError("无效请求")
-                req = json.loads(self.rfile.read(length))
+                req = json.loads(self.rfile.read(length), object_pairs_hook=panel_models.unique)
                 if not isinstance(req, dict):
                     raise ValueError("无效的请求参数")
                 # Legacy clients omit target only on a single, native installation.
@@ -292,21 +301,33 @@ def server(collector, key, port=8787, *, extra=()):
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
-if __name__ == "__main__":
-    directory = Path(os.environ["CREDENTIALS_DIRECTORY"])
-    admin = (directory / "panel.key").read_text().strip()
+def collectors(directory, admin):
     try:
         native, models = panel_models.load(panel_models.FILE)
     except FileNotFoundError:
+        if panel_models.FILE.is_symlink():
+            raise
         native, models = True, []
     collector = Collector(s.QUEUE / "history.sqlite") if native else None
     extra = []
     machine = collector
     for model in models:
-        observer = Observer(s.QUEUE, model, model.headers(directory, admin), machine)
+        try:
+            headers = model.headers(directory, admin)
+        except (OSError, ValueError):
+            # Never retry an authenticated service anonymously, or block other models.
+            headers = None
+        observer = Observer(s.QUEUE, model, headers, machine)
         extra.append(observer)
         if machine is None:
             machine = observer
+    return collector, extra
+
+
+if __name__ == "__main__":
+    directory = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    admin = (directory / "panel.key").read_text().strip()
+    collector, extra = collectors(directory, admin)
     with server(collector, admin, extra=extra) as httpd:
         for source in [collector, *extra]:
             if source is not None:

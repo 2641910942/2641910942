@@ -1,6 +1,8 @@
-# 1214 单机推理 · Agent 接手手册
+# 单机推理与多模型控制台 · Agent 接手手册
 
-仅部署 `DeepSeek-V4.1-Flash-1214`。目标机为 Ubuntu Server 24.04 LTS、双路 EPYC 9755、1536 GiB 内存和 8 张 RTX PRO 6000D。两种模式共享原始权重，各有独立导出核心，同一时刻运行一种模式。
+仓库内的部署、权重校验、调参和回退适用于 `DeepSeek-V4.1-Flash-1214`。目标机为 Ubuntu Server 24.04 LTS、双路 EPYC 9755、1536 GiB 内存和 8 张 RTX PRO 6000D。两种模式共享原始权重，各有独立导出核心，同一时刻运行一种模式。
+
+**复用面板**　未配置清单时，保留原生 1214 服务和历史库。其他模型按[接入说明](dashboard/README.md#接入其他模型)登记到同一面板。只读监控独立于 1214 的启动配方、并发上限和显存预算。
 
 **新机并发策略**　TP8 默认导出 64 路核心，双 TP4 仍为每组 16 路。网关根据目标、引擎槽位和 GPU KV 余量决定放行数，队列最多 128 个。64 路是短请求的测试上限。长请求保留 1M 窗口，实际同时执行数须在目标机测量。已部署旧版请先看[核心选择和升级](RUNBOOK.md#核心选择和升级)。
 
@@ -9,6 +11,7 @@
 | 收到的任务 | 从哪里开始 | 如何确认完成 |
 |---|---|---|
 | 查看看板 | 下载 [index.html](dashboard/index.html)，免密打开 | 页面显示“模拟数据”，刷新后恢复默认值 |
+| 接入另一项已运行的模型服务 | [模型清单](dashboard/models.example.json)和[配置步骤](dashboard/README.md#接入其他模型) | 登录后核对模型 ID、状态、只读标识和客户端地址 |
 | 审查或改代码 | [离线检查](#离线检查)和[代码入口](#代码入口) | 两套配方和回归测试通过，说明未覆盖的真机行为 |
 | 新机部署 | [真机只读检查](#真机只读检查) → [上架手册](RUNBOOK.md) 第 1–5 节 | 权重与核心通过校验，正确鉴权和 SSE 均通过 |
 | 已有服务的调参、改地址或换 Key | [看板与 API 手册](dashboard/README.md) | 核对操作结果、当前入口和一次实际客户端请求 |
@@ -24,6 +27,7 @@
 git submodule update --init upstream
 ./start-tp8.sh --plan
 ./start-tp4.sh --plan
+python3.12 -B panel_models.py dashboard/models.example.json
 python3.12 -B -m unittest discover -s tests -v
 ```
 
@@ -95,7 +99,7 @@ sudo -u hf-api python3 -B probe.py tp8
 | 硬件检查、内存预算和运行 | [runtime.py](runtime.py)、[settings.py](settings.py)、[ops/control.sh](ops/control.sh) |
 | 接入地址、鉴权与流式探测 | [access.py](access.py)、[gateway.py](gateway.py)、[probe.py](probe.py) |
 | 动态放行和排队 | [admission.py](admission.py)、[引擎指标](engine_metrics.py)、[队列测试](tests/test_admission.py) |
-| 指标、交互与主机控制 | [traffic.py](traffic.py)、[panel.py](panel.py)、[dashboard/index.html](dashboard/index.html)、[apply_settings.py](apply_settings.py) |
+| 指标、交互与主机控制 | [traffic.py](traffic.py)、[panel.py](panel.py)、[panel_models.py](panel_models.py)、[dashboard/index.html](dashboard/index.html)、[apply_settings.py](apply_settings.py) |
 | 服务和容器 | [ops](ops)、[workers](workers)、[回归测试](tests) |
 
 ## 机器预算与模式选择

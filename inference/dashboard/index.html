@@ -568,9 +568,13 @@ function init() {
   });
 }
 
+function available(tab) {
+  return state.profile.managed || (tab !== "users" && tab !== "settings" &&
+    (tab !== "trend" || state.profile.metrics !== "none"));
+}
+
 function go(k) {
-  if (!state.profile.managed && (k === "settings" || k === "users" ||
-      (k === "trend" && state.profile.metrics === "none"))) return;
+  if (!available(k)) return;
   page = k;
   filter = "";
   window.scrollTo(0, 0);
@@ -626,6 +630,8 @@ async function load(force = false, target = state?.target) {
         new Option(item.model + " · " + (item.managed ? "可管理" : item.key + " · 只读"), item.key)));
       $("target").value = next.target;
       $("picker").hidden = next.catalog.length < 2;
+    }
+    if (!state || switching || JSON.stringify(state.profile) !== JSON.stringify(next.profile)) {
       page = "overview";
       initialAccess = draft = base = null;
       awaitingAccess = false;
@@ -656,7 +662,7 @@ function paintHeader() {
   const managed = d.profile.managed;
   q("nav button").forEach((b) => {
     const tab = b.dataset.nav;
-    b.hidden = !managed && (tab === "users" || tab === "settings" || (tab === "trend" && d.profile.metrics === "none"));
+    b.hidden = !available(tab);
     b.classList.toggle("on", tab === page);
   });
   $("title").textContent = tabs[page];
@@ -664,7 +670,7 @@ function paintHeader() {
   const status = d.maintenance
     ? badge("维护中", gold)
     : d.stale || !d.online
-      ? badge("数据异常", "#bd2945")
+      ? badge(d.stale ? "数据过期" : managed ? "数据异常" : "未连接", "#bd2945")
       : badge(dot(mint) + (managed ? "运行中" : "已连接"));
   $("status").innerHTML = (demo ? badge("模拟数据", gold) + " " : "") + status;
   $("meta").innerHTML =

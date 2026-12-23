@@ -35,7 +35,8 @@ class Model:
         return "history-" + hashlib.sha256(identity.encode()).hexdigest()[:24] + ".sqlite"
 
     def __post_init__(self):
-        if not isinstance(self.key, str) or not re.fullmatch("[a-z][a-z0-9_-]{0,31}", self.key) or self.key == "native":
+        if (not isinstance(self.key, str) or not re.fullmatch("[a-z][a-z0-9_-]{0,31}", self.key)
+                or self.key == "native"):
             raise ValueError("无效的模型标识，native 为保留值")
         if not isinstance(self.model, str) or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_./:-]{0,199}", self.model):
             raise ValueError("无效的模型 ID")
@@ -55,7 +56,7 @@ class Model:
 def unique(pairs):
     result = dict(pairs)
     if len(pairs) != len(result):
-        raise ValueError("配置中有重复字段")
+        raise ValueError("JSON 中有重复字段")
     return result
 
 
@@ -101,16 +102,20 @@ COUNTERS = {
 def vllm(text, model):
     """Ignore unlabelled and other models' series, even on single-model ports."""
     values = {}
+    selected = re.compile(r'(?:^|,)\s*model_name="' + re.escape(model) + r'"(?:,|$)')
     for line in text.splitlines():
         name, _, tail = line.partition("{")
         if name not in COUNTERS:
             continue
         labels, _, raw = tail.partition("}")
-        if not re.search(r'(?:^|,)\s*model_name="' + re.escape(model) + r'"(?:,|$)', labels):
+        if not selected.search(labels):
+            continue
+        fields = raw.split(maxsplit=2)
+        if not 1 <= len(fields) <= 2:
             continue
         try:
-            number = float(raw.split()[0])
-        except (IndexError, ValueError):
+            number = float(fields[0])
+        except ValueError:
             continue
         if math.isfinite(number) and 0 <= number < 2**63 and number.is_integer():
             key = COUNTERS[name]
