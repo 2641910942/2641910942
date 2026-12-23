@@ -155,8 +155,9 @@ def gateway_ui(page):
         assert value not in s.JOB.read_text()
         control.main()
         page.click("#refresh")
+        # The URL is already in the form before the refresh response arrives.
+        expect(page.locator("#lastCheck")).to_contain_text("主机已生效")
         expect(page.locator("#baseUrl")).to_have_value(base)
-        assert "主机已生效" in page.inner_text("#lastCheck")
         assert not page.input_value("#newKey")
         assert value not in page.content()
         assert flow.api.server_port == access.endpoint(base)[1]
