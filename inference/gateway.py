@@ -49,8 +49,8 @@ class ModelProbe(dp.BackendModeProbe):
         return ok and name == MODEL, name
 
 
-def gate_options(cfg):
-    return dict(limit=cfg["limit"], worker_limit=cfg["jobs"], queue_limit=cfg["queueLimit"],
+def gate_options(mode, cfg):
+    return dict(limit=settings.gateway_limit(mode, cfg), worker_limit=cfg["jobs"], queue_limit=cfg["queueLimit"],
                 api_wait=cfg["apiWait"], worker_wait=cfg["workerWait"])
 
 
@@ -205,7 +205,7 @@ if __name__ == "__main__":
     mode = sys.argv[1]
     binding, key, cfg = access.load(), read_key(), settings.load()
     host, port = access.check_local(binding["base"])
-    with server(PORTS[mode], key, listen=port, host=host, worker_key=workers, **gate_options(cfg)) as api:
+    with server(PORTS[mode], key, listen=port, host=host, worker_key=workers, **gate_options(mode, cfg)) as api:
         api.traffic.access = access.identity(binding, key)
         api.traffic.jobs = cfg["jobs"]
         stop = threading.Event()

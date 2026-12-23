@@ -1,6 +1,6 @@
 """Readiness, auth and synchronized end-to-end SSE latency checks. No prompts or keys logged."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import http.client
 import json
 import math
@@ -10,6 +10,8 @@ import threading
 import time
 
 import access
+import engine_metrics
+import settings
 from gateway import read_key
 from runtime import MODEL, PORTS, require
 
@@ -98,17 +100,37 @@ def smoke(mode, key, wait, backends_only=False):
         print("Authenticated SSE OK", mode, chat(prompt, key, port=port_api, host=host))
 
 
+def sample_load(mode, jobs, started):
+    """Observed peaks across the host during the batch. Missing samples stay unknown."""
+    active = []
+    running = []
+    waiting = []
+    while wait(jobs, timeout=0.25).not_done:
+        live = settings.live_gateway()
+        gate = live.get("admission")
+        if gate and live.get("mode") == mode and live["time"] >= started:
+            running.append(gate["running"])
+            waiting.append(gate["waiting"])
+        counts = [engine_metrics.metrics(port).get("active_requests") for port in PORTS[mode]]
+        if None not in counts:
+            active.append(sum(counts))
+    return dict(engine_peak=max(active, default=None), gateway_peak=max(running, default=None),
+                queue_peak=max(waiting, default=None))
+
+
 def batch(mode, key, concurrency, corpus, run_id, phase):
     host, port_api = access.check_local(access.load()["base"])
     barrier = threading.Barrier(concurrency)
+    started = time.time()
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         jobs = [pool.submit(chat, f"Work item {run_id}-{i}.\n{corpus}\nSummarize in 80 words.",
                             key, 256, port_api, barrier, host) for i in range(concurrency)]
+        peaks = sample_load(mode, jobs, started)
         rows = [job.result() for job in jobs]
     require(all(r["generated"] and r["prompt_tokens"] for r in rows), "missing usage in stream")
     t = sorted(r["ttft_s"] for r in rows)
     wall = max(r["end"] for r in rows) - min(r["start"] for r in rows)
-    print(json.dumps(dict(mode=mode, phase=phase, run=run_id, concurrency=concurrency,
+    print(json.dumps(dict(mode=mode, phase=phase, run=run_id, concurrency=concurrency, **peaks,
                           p50_ttft_s=statistics.median(t), p95_ttft_s=t[math.ceil(.95 * concurrency) - 1],
                           wall_s=wall, e2e_output_tps=sum(r["generated"] for r in rows) / wall,
                           requests_s=concurrency / wall, rows=rows)), flush=True)
@@ -120,7 +142,7 @@ if __name__ == "__main__":
     ap.add_argument("--backends-only", action="store_true")
     ap.add_argument("--wait", type=int, default=0)
     ap.add_argument("--corpus", type=Path)
-    ap.add_argument("--concurrency", type=int, choices=[1, 4, 8, 16, 32], default=1)
+    ap.add_argument("--concurrency", type=int, choices=[1, 4, 8, 16, 24, 32, 40, 48, 56, 64], default=1)
     ap.add_argument("--run-id", default="01")
     args = ap.parse_args()
     key = read_key()

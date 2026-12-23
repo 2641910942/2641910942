@@ -12,7 +12,7 @@ import tempfile
 
 import settings
 from runtime import (ROOT, FLARE, GIB, MODEL, REVISION, PORTS, core, inventory,
-                     lock, plan, require)
+                     artifact, export_args, lock, plan, require)
 from sources import UP, ENGINE, FLASH, RECIPES, PIN
 
 REPO = "deepseek-ai/" + MODEL
@@ -33,29 +33,19 @@ def recipe(mode, src):
     return replace(base, checkpoints=(replace(ckpt, served_model_name=MODEL),), served_model_name=MODEL)
 
 
-def export_args(mode, gpus):
-    eight = mode == "tp8"
-    return ["export", ALIAS, "--gpus", gpus, "--max-concurrency", "32" if eight else "16",
-            "--image-concurrency", "8" if eight else "4", "--prefill-chunk-size", "16384" if eight else "4096",
-            "--mtp-draft-tokens", "7", "--speculative-token-capacity", "256" if eight else "128",
-            "--speculative-graph-budget", "96" if eight else "64", "--mla-compute-mode", "bf16",
-            "--expert-scale-compression", "native" if eight else "csf", "--draft-head-quantization", "nvfp4",
-            "--markov-head-quantization", "fp8", "--vocabulary-parallel-sampling", "--autotune-effort", "default",
-            "--row-shard-prefill", "--packed-prefill"] + (["--row-shard-attention"] if eight else [])
-
-
-def validate(mode, src):
+def validate(mode, src, cfg):
     r = recipe(mode, src)
     from ignition.cli import parse_args
     from ignition.registry import resolve
     from ignition.cli.config import Configuration
     from ignition.cli.preparation import resolve_parameters
     rank = int(mode[-1])
-    args = parse_args(export_args(mode, ",".join(map(str, range(rank)))), recipes=(r,))
+    args = parse_args(export_args(mode, ",".join(map(str, range(rank))), cfg), recipes=(r,))
     selected = resolve(ALIAS, HUB, recipes=(r,))
     require(selected.checkpoint.repository == REPO and selected.checkpoint.revision == REVISION
             and rank in r.ranks and len(r.checkpoints) == 1, "recipe mismatch")
     params = resolve_parameters(selected, args, Configuration.load(None))
+    require(params.max_concurrency == settings.profile(mode, cfg).concurrency, "wrong concurrency")
     print(mode, selected.checkpoint.repository, selected.checkpoint.revision, params.max_concurrency)
 
 
@@ -129,19 +119,21 @@ def run_cli(mode, argv):
     return main(argv, recipes=(r,), prog="ignition-1214", source_roots=roots)
 
 
-def export(mode):
-    out = core(mode)
+def export(mode, cfg):
+    spec = settings.profile(mode, cfg)
+    out = core(mode, spec.concurrency)
     out.parent.mkdir(exist_ok=True)
     require(not out.exists() and not out.with_suffix(".json").exists(), "archive old artifact first")
     require(shutil.disk_usage(ROOT).free >= 1600 * GIB, "need 1600 GiB free after weights")
-    instances = plan(mode, *inventory(), settings.load())
+    instances = plan(mode, *inventory(), cfg)
     sp.run([FLARE, "doctor"], check=True)
-    sp.run([sys.executable, FILE.with_name("runtime.py"), "peers", mode], check=True)
+    override = ["--capacity", str(spec.concurrency)] if mode == "tp8" else []
+    sp.run([sys.executable, FILE.with_name("runtime.py"), "peers", mode, *override], check=True)
     os.environ.update(HF_HUB_OFFLINE="1", HYPERFLARE_DISABLE_FUSED_MHC_ONESHOT="0" if mode == "tp8" else "1",
                       B12X_SM120_CONSUMER_PDL="1", B12X_MHC_PDL="1", B12X_SM120_DSMEM_SPLIT="1",
                       B12X_TC_GEMV_DSMEM_SPLIT="1")
     cli = [sys.executable, "-u", str(FILE), "_cli", mode]
-    args = export_args(mode, instances[0].gpus)
+    args = export_args(mode, instances[0].gpus, cfg)
     entries = []
     with sp.Popen(cli + args, stdout=sp.PIPE, text=True) as proc:
         for line in proc.stdout:
@@ -172,21 +164,26 @@ if __name__ == "__main__":
     ap.add_argument("mode", nargs="?", choices=PORTS)
     ap.add_argument("--offline", action="store_true")
     ap.add_argument("--src", type=Path, default=ROOT / "src", help="offline validation only")
+    ap.add_argument("--capacity", type=int, choices=settings.TP8)
     a = ap.parse_args()
+    if a.capacity is not None and (a.action == "download" or a.mode != "tp8"):
+        ap.error("--capacity only applies to TP8 export, verify and validate")
     if a.action != "download" and not a.mode:
         ap.error("mode required")
+    if a.action != "download":
+        cfg = settings.for_capacity(a.mode, a.capacity)
     if a.action == "validate":
-        validate(a.mode, a.src)
+        validate(a.mode, a.src, cfg)
     else:
         require(Path.home() == ROOT and os.geteuid() != 0, "run as hf with HOME=/srv/hf/data")
         with lock():
             if a.action == "verify":
-                from runtime import artifact
-                artifact(a.mode)
-                require(sha(core(a.mode)) == json.loads(core(a.mode).with_suffix(".json").read_text())["sha256"],
+                artifact(a.mode, cfg)
+                path = core(a.mode, settings.profile(a.mode, cfg).concurrency)
+                require(sha(path) == json.loads(path.with_suffix(".json").read_text())["sha256"],
                         "core digest mismatch")
                 print("Core SHA-256 OK")
             else:
                 download(a.offline)
                 if a.action == "export":
-                    export(a.mode)
+                    export(a.mode, cfg)

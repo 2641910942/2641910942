@@ -38,6 +38,14 @@ def demo(page):
         assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "light"
         page.click("#action")
         assert "243.2" in page.inner_text("#budget")
+        assert page.input_value("#capacity") == page.input_value("#limit") == "64"
+        page.select_option("#capacity", "48")
+        assert "48 路" in page.inner_text("#budget")
+        page.click('[data-mode="tp4"]')
+        assert "32 路" in page.inner_text("#budget")
+        assert not page.locator("#capacity").count()
+        page.click('[data-mode="tp8"]')
+        page.select_option("#capacity", "64")
         page.fill("#ram", "128")
         assert page.is_disabled("#review")
         page.fill("#ram", "32")
@@ -156,7 +164,7 @@ def gateway_ui(page):
         assert probe.get(flow.api.server_port, "/v1/models", flow.initial)[0] == 401
         page.click("#pause")
         page.click("#action")
-        page.fill("#limit", "25")
+        page.fill("#limit", "56")
         page.fill("#queueLimit", "80")
         page.fill("#apiWait", "45")
         page.fill("#workerWait", "360")
@@ -168,11 +176,12 @@ def gateway_ui(page):
         with patch.object(control, "host", return_value=dict(total=1536, workers=8)):
             control.main()
         live_gate = flow.api.traffic.gate.snapshot()
-        assert [live_gate[k] for k in ("limit", "queueLimit", "apiWait", "workerWait")] == [25, 80, 45, 360]
+        assert [live_gate[k] for k in ("limit", "queueLimit", "apiWait", "workerWait")] == [56, 80, 45, 360]
         page.click("#refresh")
         expect(page.locator("#alert")).to_contain_text("排队配置")
         page.click("#pause")
         page.click("#action")
+        page.select_option("#capacity", "48")
         page.fill("#cache", "960")
         page.fill("#reserve", "4")
         page.select_option("#policy", "throughput")
@@ -185,7 +194,10 @@ def gateway_ui(page):
         flow.apply_model_fixture()
         page.click("#refresh")
         expect(page.locator("#alert")).to_contain_text("引擎启动参数")
-        assert s.load()["tp8"] == dict(cache=960, reserve=4, policy="throughput")
+        assert flow.api.traffic.gate.snapshot()["limit"] == 48
+        assert flow.launch[flow.launch.index("--max-concurrency")+1] == "48"
+        assert flow.launch[flow.launch.index("--mtp-max-verification-token-budget")+1] == "240"
+        assert s.load()["tp8"] == dict(capacity=48, cache=960, reserve=4, policy="throughput")
         assert flow.launch[flow.launch.index("--prefix-cache-memory")+1] == "960G"
         assert flow.launch[flow.launch.index("--memory-limit")+1] == "-4G"
         assert flow.launch[flow.launch.index("--scheduler-policy")+1] == "throughput"

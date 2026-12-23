@@ -13,9 +13,15 @@
 | 高 | upstream/deploy/export-*.sh 末尾，engine/ignition/cli/serve.py | 从固定绝对路径猜 cache entry，解析失败可退出 0。本站使用引擎明确的 Exported cache entry 输出，检查数量、目录、产物大小，成功后写版本、参数、时间、长度与 SHA-256。启动检查记录和时间大小，完整哈希在验收和维护窗口复查。 |
 | 高 | upstream/deploy/start-hyperflare-4x2.sh，hyperflare_86kd/ram_offload.py | GPU 命令失败可被当作 0，双模式默认锁不一致，生成参数默认绕过平台性能检查。本站使用同一维护锁、拒绝异常读数和忙卡、按 PCI 地址和节点组卡、保留医生检查。锁不约束其他账户启动的作业，需专用主机。 |
 | 高 | engine/pyproject.toml 的 tool.uv.sources | 直接 editable 解析会跟踪 FlashInfer main，与本地源码冲突，已实测到 uv 报 conflicting URLs。本站独立锁定 prepare 依赖和本地源码，再单独以 --no-sources --no-deps 安装 Ignition。Rust 使用引擎的 Cargo.lock。 |
-| 中 | upstream/deploy/tf500_dual_proxy.py 中的 _over、acquire | max_inflight 负责分流，当所有后端繁忙时不构成硬上限。网关在健康实例中先筛选仍有请求额度和 KV 预算的端口，再按前缀亲和路由。默认全局最多 32 路，有界等候，超过容量或超时返回 429。 |
+| 中 | upstream/deploy/tf500_dual_proxy.py 中的 _over、acquire | max_inflight 负责分流，当所有后端繁忙时不构成硬上限。网关在健康实例中先筛选仍有请求额度和 KV 预算的端口，再按前缀亲和路由。新机 TP8 最高 64 路，双 TP4 每组最高 16 路，有界等候，超过容量或超时返回 429。 |
 | 中 | upstream/hyperflare_86kd/recipe_tp8.py 中的 _extend_rank_table，TP8 weights 补丁 | 8 路成本表复用其他 rank 的估计，288→320 改动涉及权重、尺度和 scratch，不能仅凭填零证明所有输出相同。实机记录峰值显存和每卡 KV，使用同一权重对照验证工具、视觉、长文、采样和参考答案。 |
 | 中 | upstream/bench/run_matrix_hf4x2.py 和 run_matrix_tp8.py | 两阶段使用相同输入，先预填再测热缓存解码。4+4 基准可直连实例，TP8 可经网关。部署决策使用同一网关同一请求集。 |
+
+## TP8 并发与切换复核
+
+- 固定版 Ignition 的 `components/capacity.py` 将单实例并发上限定为 64。按上游 `export-ds41-tp8.sh` 和 `start-hyperflare-tp8.sh` 的分档设置推测解码。本站[规格表](settings.py)同时用于导出、启动和变更验收。32、48、64 路均通过固定版 1214 配方解析。48、64 路都会把部分请求存储向上补齐到 64，实机需要重新测显存和 KV。
+- 旧流程在停掉原服务后才校验导出参数。现在切换前先核对核心记录、版本、文件大小和修改时间、导出参数及卡序。此时允许当前服务占用 GPU，正式启动仍要检查空闲。快速检查不代替 `prepare.py verify` 的完整 SHA-256 校验。
+- 旧流程在新引擎启动失败时短暂移除暂停标记，状态文件写入出错也可能中断回退。现在恢复期间沿用同一标记，状态写入失败仍尝试恢复。已恢复接入后若 SSE 探针失败，会再次暂停并尝试回退。磁盘耗尽、断电和旧核心损坏仍可能需要人工恢复。
 
 ## 资源预算复核
 
@@ -64,11 +70,13 @@
 
 [调度器](admission.py)使用固定窗口 1,048,576。预估每次请求的 KV 占用时按 JSON 字节数加上消息开销和输出预算，最高按一个完整窗口计。输出取两个 max token 字段中较大的正整数，缺省计 8192。原请求原样转发。此估算用于放行，不能作为分词计量、账单或对上下文合法性的判断。中文转义、工具、图片、大输出和前缀复用均会造成偏差。
 
+每个端口的放行上限同时受配置和 `active_requests + free_request_slots` 限制。等待 GPU 完成取消的槽位不能复用。缺失槽位指标或 KV 遥测过期时，TP8 新增请求按最高 32 路控制，不中断已放行的请求。
+
 每个端口独立取 GPU KV 总量的 80%，TP8 另设 24 个完整窗口上限，双 TP4 每端口最多 8 个。扣除该端口已放行请求的预算。再以空闲页和可能回收的缓存页之和为约束，最多计入总容量，保留总量的 10%，扣除采样开始后新放行的请求。两种算法取较小的可用量。缓存页是否能及时回收取决于引擎。没有有效指标或上次采样已超过 6 秒时，预算降至 TP8 最多 16 个窗口、TP4 每端口最多 4 个，仍受最近已知总量的 80% 限制。以上是保守的初始策略，无法保证实机不发生抢占或 OOM。1 TiB 主机前缀缓存不计入 GPU 活跃 KV。
 
 [回归测试](tests/test_admission.py)覆盖独立端口预算、长短请求混合、排队优先级、断开、维护、超时和 SSE 透传。上架后还需以真实长短文本回放校准估值，检查排队时间、首字 p95、缓存回收、可用显存、错误率和重试次数。受控回放中若长任务一直等不到足够余量，先降低总并发再复测。
 
-在云端用回环地址、模拟推理后端和合成 KV 指标，让 64 个请求同时在途。短请求两个模式都达到 32 个执行、32 个等候。每个请求按 1M 预留时，TP8 为 24 个执行、40 个等候，双 TP4 为 16 个执行、48 个等候。四组均收到 64 份完整 SSE。另以临时证书和 Nginx 1.26.3 验证短请求的 64 路 HTTPS 转发。此处的 1M 由输出预算触发，未发送百万 Token 文本，不能据此推算推理速度。
+在云端用回环地址、模拟推理后端和合成 KV 指标，让 64 个请求同时在途。短请求下 TP8 放行 64 个、等候 0 个，双 TP4 放行 32 个、等候 32 个。每个请求按 1M 预留时，TP8 放行 24 个、等候 40 个，双 TP4 放行 16 个、等候 48 个。四组均收到 64 份完整 SSE。另以临时证书和 Nginx 1.26.3 验证短请求的 64 路 HTTPS 转发。此处的 1M 由输出预算触发，未发送百万 Token 文本，不能据此推算推理速度。
 
 ## 可重复检查和边界
 
@@ -80,7 +88,9 @@ sudo systemd-analyze verify ops/*.service ops/*.path workers/hfworkers.slice
 HF_API_GID="$(id -g hf-api)" docker compose -f workers/compose.yaml config --quiet
 sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B -m pytest -p no:cacheprovider -q upstream/tests
 sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B prepare.py validate tp4
-sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B prepare.py validate tp8
+for capacity in 32 48 64; do
+  sudo -u hf -H /srv/hf/data/build/.venv/bin/python -B prepare.py validate tp8 --capacity "$capacity" || exit 1
+done
 ```
 
 云端已检查两套源码补丁可应用与重复验证、真实 Ignition 配方参数解析、uv 锁文件解析与安装预演、ShellCheck、systemd 用户模式静态检查、上游单测和本站离线测试。切换测试模拟 systemctl、runuser 和探针；网关测试使用本地 HTTP 模拟推理后端。云端是无目标 GPU 的 Debian 环境，未执行 Ubuntu 系统服务启动、完整 CUDA/Rust 构建、真实 1214 下载、模型导出、生产 HTTPS、真实推理或吞吐复测。系统级 systemd 验证需要真机管理员权限。上架后按手册逐项验证。

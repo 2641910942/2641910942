@@ -2,6 +2,8 @@
 
 仅部署 `DeepSeek-V4.1-Flash-1214`。目标机为 Ubuntu Server 24.04 LTS、双路 EPYC 9755、1536 GiB 内存和 8 张 RTX PRO 6000D。两种模式共享原始权重，各有独立导出核心，同一时刻运行一种模式。
 
+**新机并发策略**　TP8 默认导出 64 路核心，双 TP4 仍为每组 16 路。网关根据目标、引擎槽位和 GPU KV 余量决定放行数，队列最多 128 个。64 路是短请求的测试上限。长请求保留 1M 窗口，实际同时执行数须在目标机测量。已部署旧版请先看[核心选择和升级](RUNBOOK.md#核心选择和升级)。
+
 **接手顺序**　先读 [维护约定](AGENTS.md)，核对 [已知风险与审查范围](REVIEW.md)，再按下表选择入口。除特殊说明外，命令均在 `inference/` 执行。真机目录为 `/srv/hf/app/inference`，项目数据根为 `/srv/hf`。
 
 | 收到的任务 | 从哪里开始 | 如何确认完成 |
@@ -30,11 +32,14 @@ python3.12 -B -m unittest discover -s tests -v
 ```bash
 src="${XDG_CACHE_HOME:-$HOME/.cache}/hf-1214/src"
 python3.12 -B sources.py "$src" --audit-only
-python3.12 -B prepare.py validate tp8 --src "$src"
+for capacity in 32 48 64; do
+  python3.12 -B prepare.py validate tp8 --capacity "$capacity" --src "$src" || exit 1
+  ./start-tp8.sh --plan "$capacity" || exit 1
+done
 python3.12 -B prepare.py validate tp4 --src "$src"
 ```
 
-两条校验都应返回 `deepseek-ai/DeepSeek-V4.1-Flash-1214` 与 [固定提交](weights/README.md)，并分别显示 32、16 路单实例并发。已安装 Playwright 和 Chromium 时运行 `python3.12 -B tests/ui_check.py`。更多静态检查和上游测试见 [复测命令](REVIEW.md#可重复检查和边界)。测试中的网关使用临时端口，模型、systemd 和显卡由测试环境模拟。
+四组校验都应返回 `deepseek-ai/DeepSeek-V4.1-Flash-1214` 与 [固定提交](weights/README.md)，并显示 TP8 的 32、48、64 路和 TP4 单实例的 16 路。已安装 Playwright 和 Chromium 时运行 `python3.12 -B tests/ui_check.py`。更多静态检查和上游测试见 [复测命令](REVIEW.md#可重复检查和边界)。测试中的网关使用临时端口，模型、systemd 和显卡由测试环境模拟。
 
 ## 真机只读检查
 
@@ -101,13 +106,13 @@ sudo -u hf-api python3 -B probe.py tp8
 |---|---|---|
 | 实例和端口 | 1 × 8 卡，30000 | 2 × 4 卡，30001、30002 |
 | CPU 和内存 | 两节点交错分配 | 每实例绑本地四卡和内存 |
-| 最大活跃并发（KV 不足时动态降低） | 32 | 16 + 16 |
+| 新机并发上限（KV 不足时动态降低） | 64 | 16 + 16 |
 | 主机前缀缓存 | 1024 GiB，共享 | 384 GiB × 2，分离 |
 | 扣除 32 GiB 员工后的名义余量 | 243.2 GiB | 302.4 GiB |
 | 每卡预留 | 4.5 GiB | 2 GiB |
 | Prefill 分块、视觉并发 | 16384、8 | 4096、每组 4 |
 | 注意力行切分、专家尺度 | 开、native | 关、CSF |
-| DSpark 草稿数、验证预算 | 7、160 | 7、每组 80 |
+| DSpark 草稿数、验证预算 | 7、240 | 7、每组 80 |
 | 主要成本 | 每层集合通信要跨更多卡 | 重复加载权重，缓存要保持路由亲和 |
 
 [![1214 推理控制台模拟数据](dashboard/preview.png)](dashboard/README.md)

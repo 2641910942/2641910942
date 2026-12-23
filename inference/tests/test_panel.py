@@ -189,6 +189,52 @@ class Tuning(unittest.TestCase):
             self.assertEqual(post(self.config), 409)
             self.assertEqual(json.loads(s.JOB.read_text())["config"], self.config)
 
+    def test_missing_capacity_never_stops_original_service(self):
+        self.config["tp8"]["capacity"] = 48
+        req = dict(mode="tp8", source="tp8", config=self.config, before=self.before, at=time.time())
+        with (patch.object(controller, "host", return_value={"total": 1536, "workers": 8}),
+              patch.object(controller, "run", side_effect=FileNotFoundError) as run,
+              patch.object(controller, "stop") as stop, self.assertRaises(FileNotFoundError)):
+            controller.apply(req)
+        self.assertEqual(run.call_args.args[-4:], ("artifact", "tp8", "--capacity", "48"))
+        stop.assert_not_called()
+        self.assertFalse(s.DRAIN.exists())
+        self.assertEqual(s.load(), self.before)
+
+    def test_rollback_preserves_pause_when_status_write_fails(self):
+        markers = []
+
+        def launch(mode, full):
+            markers.append(s.DRAIN.stat().st_ino)
+            if len(markers) == 1:
+                raise RuntimeError("failed restart")
+
+        with (patch.object(controller, "result", side_effect=[None, None, OSError(), None]),
+              patch.object(controller, "drain"), patch.object(controller, "stop"),
+              patch.object(controller, "start", side_effect=launch), patch.object(controller, "check")):
+            controller.deploy("tp8", "tp8", lambda: None, lambda: None, restart=True, full=True, success="ok")
+        self.assertEqual(len(markers), 2)
+        self.assertEqual(markers[0], markers[1])
+        self.assertFalse(s.DRAIN.exists())
+
+    def test_restore_after_losing_new_gateway(self):
+        req = dict(mode="tp8", source="tp8", config=self.config, before=self.before, at=time.time())
+
+        def lose_target(mode, full):
+            s.LIVE.unlink(missing_ok=True)
+
+        with (patch.object(controller, "host", return_value={"total": 1536, "workers": 8}),
+              patch.object(controller, "artifact"), patch.object(controller, "stop"),
+              patch.object(controller, "check", side_effect=[None, RuntimeError("SSE failed"), None]),
+              patch.object(controller, "start", side_effect=lose_target) as start,
+              patch.object(controller.time, "sleep")):
+            s.write_json(s.LIVE, dict(mode="tp8", time=time.time()+2, active=0))
+            controller.apply(req)
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(s.load(), self.before)
+        self.assertFalse(s.DRAIN.exists())
+        self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
+
     def test_success_and_rollback(self):
         req = dict(mode="tp8", source="tp8", config=self.config, before=self.before, at=time.time())
         with patch.object(controller, "host", return_value={"total":1536, "workers":8}), \

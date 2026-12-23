@@ -27,8 +27,9 @@ install -m 0640 ops/build.toml "$HOME/build/pyproject.toml"
 )
 py="$HOME/build/.venv/bin/python"
 uv pip install --python "$py" --no-sources --no-deps -e "$HOME/src/engine"
-for mode in tp4 tp8; do
-    "$py" prepare.py validate "$mode"
+"$py" prepare.py validate tp4
+for capacity in 32 48 64; do
+    "$py" prepare.py validate tp8 --capacity "$capacity"
 done
 "$py" -c 'import torch, flashinfer, b12x, flare_heliopause; print(torch.__version__, torch.version.cuda)'
 "$py" -m pytest -q -p no:cacheprovider upstream/tests

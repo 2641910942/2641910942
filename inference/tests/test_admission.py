@@ -21,7 +21,8 @@ M = admission.CONTEXT
 
 
 def gauge(total, free, cached=0):
-    return dict(total_kv_tokens=total, free_kv_tokens=free, cached_kv_tokens=cached)
+    return dict(total_kv_tokens=total, free_kv_tokens=free, cached_kv_tokens=cached,
+                active_requests=0, free_request_slots=64)
 
 
 def body(name, output=512):
@@ -43,10 +44,10 @@ class Queuing(unittest.TestCase):
         tmp = Path(ctx.enter_context(tempfile.TemporaryDirectory()))
         ctx.enter_context(patch.multiple(s, ACTIVE=tmp / "config", DRAIN=tmp / "drain"))
 
-    def serve(self, count=1, **options):
+    def serve(self, count=1, handler=Recorder, **options):
         self.nodes = []
         for _ in range(count):
-            node = self.ctx.enter_context(live(ThreadingHTTPServer(("127.0.0.1", 0), Recorder)))
+            node = self.ctx.enter_context(live(ThreadingHTTPServer(("127.0.0.1", 0), handler)))
             node.model, node.events = rt.MODEL, []
             self.nodes.append(node)
         ports = [node.server_port for node in self.nodes]
@@ -149,9 +150,9 @@ class Queuing(unittest.TestCase):
 
     def test_atomic_per_port_reservations_and_projected_caps(self):
         # Keep all leases open until the last attempt to exercise a burst between scrapes.
-        for ports, size, cap in [((1,), 512, 32), ((1, 2), 512, 32),
+        for ports, size, cap in [((1,), 512, 64), ((1, 2), 512, 32),
                                  ((1,), M, 24), ((1, 2), M, 16)]:
-            gate = admission.Admission(ports, 32, 8, 0, 120, 600)
+            gate = admission.Admission(ports, 64, 8, 0, 120, 600)
             for port in ports:
                 gate.update(port, gauge(32*M, 32*M), time.monotonic())
             with self.subTest(ports=ports, size=size), ExitStack() as held:
@@ -161,11 +162,84 @@ class Queuing(unittest.TestCase):
                 snap = gate.snapshot()
                 self.assertEqual(snap["running"], cap)
                 self.assertTrue(all(p["active"] <= 16 for p in snap["pools"].values()) if len(ports) == 2
-                                else snap["running"] <= 32)
+                                else snap["running"] <= 64)
                 with self.assertRaises(admission.Rejected) as refused, gate.request(False, size, lambda: False) as extra:
                     gate.acquire(extra, {}, ports, lambda allowed: SimpleNamespace(port=allowed[0]))
                 self.assertEqual(refused.exception.status, 429)
             self.assertEqual(gate.snapshot()["running"], 0)
+
+    def test_legacy_core_and_tp4_cannot_inherit_64_slots(self):
+        old = s.load()
+        old["tp8"].pop("capacity")
+        old["limit"] = 27
+        s.write_json(s.ACTIVE, old)
+        self.assertEqual(s.load()["tp8"]["capacity"], 32)
+        self.assertEqual(gateway.gate_options("tp8", s.load())["limit"], 27)
+        for size, expected in [(32, 32), (48, 48), (64, 56)]:
+            cfg = dict(s.DEFAULT, limit=56, tp8=dict(s.DEFAULT["tp8"], capacity=size))
+            self.assertEqual(gateway.gate_options("tp8", cfg)["limit"], expected)
+            self.assertEqual(gateway.gate_options("tp4", cfg)["limit"], 32)
+        for invalid in [16, 56, 64.0, True, "64"]:
+            with self.assertRaises(ValueError):
+                s.validate(dict(s.DEFAULT, tp8=dict(s.DEFAULT["tp8"], capacity=invalid)))
+
+    def test_stale_data_blocks_new_slots_but_keeps_old_leases(self):
+        gate = admission.Admission((1,), 64, 8, 0, 120, 600)
+        row = gauge(32*M, 32*M)
+        gate.update(1, row, time.monotonic())
+        with ExitStack() as held:
+            def acquire():
+                ticket = held.enter_context(gate.request(False, 1, lambda: False))
+                gate.acquire(ticket, {}, (1,), lambda _: SimpleNamespace(port=1))
+
+            for _ in range(40):
+                acquire()
+            gate.update(1, row, time.monotonic() - 10)
+            with self.assertRaises(admission.Rejected):
+                acquire()
+            self.assertEqual(gate.snapshot()["running"], 40)
+            self.assertEqual(gate.snapshot()["pools"][1]["slots"], 32)
+            gate.update(1, row, time.monotonic())
+            acquire()
+            self.assertEqual(gate.snapshot()["running"], 41)
+
+    def test_reported_slots_can_only_lower_engine_limit(self):
+        gate = admission.Admission((1,), 48, 8, 0, 120, 600)
+        row = gauge(32*M, 32*M)
+        for free, expected in [(60, 48), (30, 38), (0, 8), (None, 32)]:
+            row.update(active_requests=8, free_request_slots=free)
+            if free is None:
+                del row["free_request_slots"]
+            gate.update(1, row, time.monotonic())
+            self.assertEqual(gate.snapshot()["pools"][1]["slots"], expected)
+
+    def test_64_short_streams_delivered_exactly_once(self):
+        release = threading.Event()
+
+        class Held(Recorder):
+            def do_POST(self):
+                release.wait(10)
+                super().do_POST()
+
+        # The standard library test backend only queues five incoming connects by default.
+        with patch.object(ThreadingHTTPServer, "request_queue_size", 128):
+            self.serve(handler=Held)
+        self.update(32*M, total=32*M)
+        raw = [body(str(i)) for i in range(64)]
+        with ThreadPoolExecutor(64) as pool:
+            try:
+                jobs = [pool.submit(self.send, item) for item in raw]
+                end = time.monotonic() + 3
+                while self.gate.snapshot()["running"] < 64 and time.monotonic() < end:
+                    time.sleep(0.01)
+                self.assertEqual(self.gate.snapshot()["running"], 64)
+            finally:
+                release.set()
+            for job in jobs:
+                status, _, stream = job.result()
+                self.assertEqual(status, 200)
+                self.assertTrue(stream.endswith(b"data: [DONE]\n\n"))
+        self.assertCountEqual(self.nodes[0].events, raw)
 
     def test_poll_loop_updates_metrics(self):
         self.serve()
@@ -185,7 +259,7 @@ class Queuing(unittest.TestCase):
         legacy = {k: v for k, v in s.DEFAULT.items() if k not in s.QUEUE_DEFAULTS}
         s.write_json(s.ACTIVE, legacy)
         self.assertEqual(s.load(), s.DEFAULT)
-        for bad in [dict(queueLimit=129), dict(limit=33), dict(limit=0), dict(apiWait=True), dict(workerWait=0)]:
+        for bad in [dict(queueLimit=129), dict(limit=65), dict(limit=0), dict(apiWait=True), dict(workerWait=0)]:
             with self.assertRaises(ValueError):
                 s.validate({**s.DEFAULT, **bad})
         self.serve()

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import tempfile
 import time
+from typing import NamedTuple
 
 ROOT = Path("/srv/hf")
 CONFIG = ROOT / "config"
@@ -20,13 +21,35 @@ GIB = 1 << 30
 PORTS = {"tp4": (30001, 30002), "tp8": (30000,)}
 HEADROOM = {"tp4": 256, "tp8": 192}
 
-QUEUE_DEFAULTS = {"limit": 32, "queueLimit": 128, "apiWait": 120, "workerWait": 600}
+
+class Profile(NamedTuple):
+    concurrency: int
+    speculative_tokens: int
+    graph_budget: int
+    mtp_budget: int
+
+
+TP4 = Profile(16, 128, 64, 80)
+TP8 = {p.concurrency: p for p in (
+    Profile(32, 256, 96, 160),
+    Profile(48, 320, 112, 240),
+    Profile(64, 320, 112, 240),
+)}
+QUEUE_DEFAULTS = {"limit": 64, "queueLimit": 128, "apiWait": 120, "workerWait": 600}
 DEFAULT = {
     **QUEUE_DEFAULTS,
-    "tp8": {"cache": 1024, "reserve": 4.5, "policy": "balanced"},
+    "tp8": {"capacity": 64, "cache": 1024, "reserve": 4.5, "policy": "balanced"},
     "tp4": {"cache": 384, "reserve": 2, "policy": "balanced"},
     "ram": 32, "cpu": 16, "jobs": 8,
 }
+
+
+def profile(mode, cfg):
+    return TP8[cfg["tp8"]["capacity"]] if mode == "tp8" else TP4
+
+
+def gateway_limit(mode, cfg):
+    return min(cfg["limit"], len(PORTS[mode]) * profile(mode, cfg).concurrency)
 
 
 def host():
@@ -83,13 +106,15 @@ def validate(cfg):
     if not isinstance(cfg, dict) or cfg.keys() != DEFAULT.keys():
         raise ValueError("配置字段不完整")
     for field, low, high in (("ram", 8, 128), ("cpu", 1, 32), ("jobs", 1, 24),
-                             ("limit", 1, 32), ("queueLimit", 0, 128), ("apiWait", 1, 600), ("workerWait", 1, 1800)):
+                             ("limit", 1, 64), ("queueLimit", 0, 128), ("apiWait", 1, 600), ("workerWait", 1, 1800)):
         if type(cfg[field]) is not int or not low <= cfg[field] <= high:
             raise ValueError(f"{field} 超出范围")
     for mode, cap in (("tp8", 1024), ("tp4", 384)):
         item = cfg[mode]
         if not isinstance(item, dict) or item.keys() != DEFAULT[mode].keys():
             raise ValueError("实例配置无效")
+        if mode == "tp8" and (type(item["capacity"]) is not int or item["capacity"] not in TP8):
+            raise ValueError("TP8 核心并发规格应为 32、48 或 64")
         cache, reserve = item["cache"], item["reserve"]
         if type(cache) is not int or not 64 <= cache <= cap or cache % 32:
             raise ValueError("缓存量需按 32 GiB 步进，且不能超过当前模式上限")
@@ -112,9 +137,21 @@ def load():
     if not ACTIVE.exists():
         return deepcopy(DEFAULT)
     cfg = json.loads(ACTIVE.read_text())
+    # Existing installations used an unversioned 32-slot TP8 artifact.
+    if isinstance(cfg, dict) and isinstance(cfg.get("tp8"), dict) and "capacity" not in cfg["tp8"]:
+        cfg["tp8"]["capacity"] = 32
     if isinstance(cfg, dict) and cfg.keys() == DEFAULT.keys() - QUEUE_DEFAULTS.keys():
         cfg.update(QUEUE_DEFAULTS)
     return validate(cfg)
+
+
+def for_capacity(mode, capacity):
+    cfg = load()
+    if capacity is not None:
+        if mode != "tp8" or type(capacity) is not int or capacity not in TP8:
+            raise ValueError("Only TP8 supports 32, 48 or 64 slots")
+        cfg[mode]["capacity"] = capacity
+    return cfg
 
 
 def check_budget(mode, cfg, total):

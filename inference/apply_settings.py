@@ -1,5 +1,5 @@
 """Privileged one-shot. Only allowlisted values and fixed commands may reach systemd."""
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 import fcntl
 import json
 import os
@@ -22,8 +22,9 @@ def result(status, message):
     s.write_json(s.RESULT, dict(status=status, message=message, time=int(time.time())), 0o644)
 
 
-def artifact(mode):
-    run("runuser", "-u", "hf", "--", "/usr/bin/python3", "-B", "runtime.py", "artifact", mode)
+def artifact(mode, cfg):
+    override = ["--capacity", str(cfg["tp8"]["capacity"])] if mode == "tp8" else []
+    run("runuser", "-u", "hf", "--", "/usr/bin/python3", "-B", "runtime.py", "artifact", mode, *override)
 
 
 def check(mode, wait=False):
@@ -59,11 +60,14 @@ def paused():
                 s.DRAIN.unlink()
 
 
-def drain(mode):
+def drain(mode, *, recovering=False):
     started = time.time()
     for _ in range(90):
         time.sleep(1)
         live = s.live_gateway()
+        if recovering and not live:
+            # A failed new gateway cannot report a drain. Still restore the old one.
+            return
         if live.get("mode") == mode and live["time"] >= started + 1 and live.get("active") == 0:
             return
     raise RuntimeError("等待在途请求结束超时")
@@ -87,7 +91,9 @@ def verify_launch(mode, cfg, proc=Path("/proc")):
     ports = []
     item = cfg[mode]
     reserve = int(item["reserve"] * 1024)
-    flags = {"--prefix-cache-memory": f'{item["cache"]}G', "--scheduler-policy": item["policy"],
+    spec = s.profile(mode, cfg)
+    flags = {"--max-concurrency": str(spec.concurrency), "--mtp-max-verification-token-budget": str(spec.mtp_budget),
+             "--prefix-cache-memory": f'{item["cache"]}G', "--scheduler-policy": item["policy"],
              "--memory-limit": f"-{reserve}M" if reserve % 1024 else f"-{reserve // 1024}G"}
     for child in children:
         argv = (proc / child / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
@@ -105,11 +111,13 @@ def start(mode, full=True):
     run("systemctl", "start", *units(mode, full))
     cfg = s.load()
     identity = access.identity(access.load(), access.KEY.read_text().strip())
+    expected = {k: cfg[k] for k in s.QUEUE_DEFAULTS}
+    expected["limit"] = s.gateway_limit(mode, cfg)
     for _ in range(30):
         live = s.live_gateway()
         if (live.get("since", 0) >= started and live.get("mode") == mode
                 and live.get("access") == identity and live.get("jobs") == cfg["jobs"]
-                and all((live.get("admission") or {}).get(k) == cfg[k] for k in s.QUEUE_DEFAULTS)):
+                and all((live.get("admission") or {}).get(k) == v for k, v in expected.items())):
             break
         time.sleep(1)
     else:
@@ -122,42 +130,51 @@ def start(mode, full=True):
 def deploy(source, target, save, restore, *, restart, full, success):
     """Use the same drain, verification and rollback sequence for model and API changes."""
     if restart:
-        if full:
-            artifact(target)
         check(source)
         result("running", "暂停接入，等待在途请求结束")
     guard = paused if restart else nullcontext
-    changed = False
-    try:
-        with guard():
+
+    def rollback():
+        # Status reporting must never prevent a rollback.
+        with suppress(OSError):
+            result("running", "应用失败，正在恢复原配置")
+        try:
             if restart:
-                drain(source)
-            changed = True
+                stop(target, full)
+        finally:
+            restore()
+        if restart:
+            start(source, full)
+
+    failed = False
+    with guard():
+        if restart:
+            drain(source)
+        try:
             if restart:
                 stop(source, full)
             save()
             if restart:
                 result("running", "正在验证进程、网关与流式推理")
                 start(target, full)
-        if restart:
+        except Exception:
+            # Keep maintenance in place until the previous service is ready.
+            rollback()
+            failed = True
+    if restart and not failed:
+        try:
             check(target)
-    except Exception:
-        if not changed:
-            raise
-        result("running", "应用失败，正在恢复原配置")
-        with guard():
-            try:
-                if restart:
-                    stop(target, full)
-            finally:
-                restore()
-            if restart:
-                start(source, full)
+        except Exception:
+            with paused():
+                drain(target, recovering=True)
+                rollback()
+            failed = True
+    if failed:
         if restart:
             check(source)
         result("failed", "应用失败，已恢复原配置并通过检查")
-        return
-    result("ok", success)
+    else:
+        result("ok", success)
 
 
 def apply_access(req, live):
@@ -235,6 +252,11 @@ def apply(req):
     if limits:
         checks.append("员工资源组实际配额")
     result("running", "正在检查配置与服务")
+    if full:
+        # Check both the proposed core and the rollback path before draining.
+        artifact(target, cfg)
+        if source != target or s.profile(source, old) != s.profile(target, cfg):
+            artifact(source, old)
     deploy(source, target, lambda: save(cfg), lambda: save(old), restart=restart, full=full,
            success="主机已生效 · 已验证" + "、".join(checks))
 

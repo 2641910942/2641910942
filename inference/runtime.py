@@ -32,18 +32,35 @@ def require(test, message):
         raise ValueError(message)
 
 
-def core(mode):
-    return ROOT / "cores" / f"{MODEL}-{mode}.safetensors"
+def core(mode, capacity=None):
+    if mode == "tp8":
+        capacity = settings.DEFAULT["tp8"]["capacity"] if capacity is None else capacity
+        require(capacity in settings.TP8, "Unknown TP8 profile")
+    suffix = f"-c{capacity}" if mode == "tp8" and capacity != 32 else ""
+    return ROOT / "cores" / f"{MODEL}-{mode}{suffix}.safetensors"
 
 
-def parse_cards(output, node_for):
+def export_args(mode, gpus, cfg=None):
+    spec = settings.profile(mode, settings.DEFAULT if cfg is None else cfg)
+    eight = mode == "tp8"
+    return ["export", MODEL.lower(), "--gpus", gpus, "--max-concurrency", str(spec.concurrency),
+            "--image-concurrency", "8" if eight else "4", "--prefill-chunk-size", "16384" if eight else "4096",
+            "--mtp-draft-tokens", "7", "--speculative-token-capacity", str(spec.speculative_tokens),
+            "--speculative-graph-budget", str(spec.graph_budget), "--mla-compute-mode", "bf16",
+            "--expert-scale-compression", "native" if eight else "csf", "--draft-head-quantization", "nvfp4",
+            "--markov-head-quantization", "fp8", "--vocabulary-parallel-sampling", "--autotune-effort", "default",
+            "--row-shard-prefill", "--packed-prefill"] + (["--row-shard-attention"] if eight else [])
+
+
+def parse_cards(output, node_for, *, idle=True):
     groups = {0: [], 1: []}
     identities = set()
     for row in csv.reader(output.splitlines(), skipinitialspace=True):
         index, model, bus, total, used, cap = (s.strip() for s in row)
         require("RTX PRO 6000" in model.upper() and cap == "12.0" and int(total) >= 80000,
                 f"Unexpected GPU {index}: {model}, SM {cap}, {total} MiB")
-        require(0 <= int(used) <= 2048, f"GPU {index} busy ({used} MiB)")
+        if idle:
+            require(0 <= int(used) <= 2048, f"GPU {index} busy ({used} MiB)")
         require(re.fullmatch(r"(?:0000)?0000:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", bus),
                 f"Unexpected PCI domain: {bus}")
         bdf = bus[-12:].lower()
@@ -54,6 +71,14 @@ def parse_cards(output, node_for):
     require(sorted(i for group in groups.values() for _, i in group) == list(range(8)),
             "Need exactly 8 distinct physical GPUs, no MIG or remapping")
     return [",".join(str(i) for _, i in sorted(g)) for g in groups.values()]
+
+
+def placement(*, idle):
+    query = "index,name,pci.bus_id,memory.total,memory.used,compute_cap"
+    output = sp.check_output(["nvidia-smi", "--query-gpu=" + query, "--format=csv,noheader,nounits"],
+                             text=True, timeout=30)
+    return parse_cards(output, lambda bus: int((Path("/sys/bus/pci/devices") / bus / "numa_node").read_text()),
+                       idle=idle)
 
 
 def inventory():
@@ -74,10 +99,7 @@ def inventory():
         memory.append((info["MemTotal"], info["MemFree"] + max(0, info["FilePages"] - info["Shmem"])))
     require(len(sockets) == 2, "Expected dual socket")
     require(shutil.which("numactl"), "Install numactl")
-    query = "index,name,pci.bus_id,memory.total,memory.used,compute_cap"
-    output = sp.check_output(["nvidia-smi", "--query-gpu=" + query, "--format=csv,noheader,nounits"],
-                             text=True, timeout=30)
-    groups = parse_cards(output, lambda bus: int((Path("/sys/bus/pci/devices") / bus / "numa_node").read_text()))
+    groups = placement(idle=True)
     active = sp.check_output(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
                              text=True, timeout=30).strip()
     require(not active, "Compute processes present, drain host first")
@@ -91,6 +113,7 @@ def plan(mode, groups, memory, config=None):
     settings.check_budget(mode, cfg, nominal)
     margin = settings.HEADROOM[mode]
     tune = cfg[mode]
+    spec = settings.profile(mode, cfg)
     options = dict(prefix_cache_memory_gib=tune["cache"], gpu_memory_reserve_gib=tune["reserve"],
                    scheduler_policy=tune["policy"])
     # Limit both nominal allocation and a conservative estimate at launch.
@@ -98,14 +121,16 @@ def plan(mode, groups, memory, config=None):
     if mode == "tp4":
         require(all(len(g.split(",")) == 4 for g in groups), "TP4 requires four local cards per node")
         return build_tf500_pair(gpus_a=groups[0], gpus_b=groups[1], socket_ram_gib=ram,
-                                min_socket_headroom_gib=margin // 2, **options)
+                                min_socket_headroom_gib=margin // 2, per_instance_concurrency=spec.concurrency,
+                                mtp_token_budget=spec.mtp_budget, **options)
     return (build_tp8_instance(gpus=",".join(filter(None, groups)), host_ram_gib=2 * ram,
-                               min_host_headroom_gib=margin, max_concurrency=32, mtp_token_budget=160, **options),)
+                               min_host_headroom_gib=margin, max_concurrency=spec.concurrency,
+                               mtp_token_budget=spec.mtp_budget, **options),)
 
 
 def commands(mode, instances):
     return [i.numactl_prefix() + [str(FLARE)] + i.flare_args(
-        str(core(mode)), host="127.0.0.1", served_model_name=MODEL, bypass_performance_check=False
+        str(core(mode, i.max_concurrency)), host="127.0.0.1", served_model_name=MODEL, bypass_performance_check=False
     ) for i in instances]
 
 
@@ -148,14 +173,23 @@ def supervise(argv):
                 p.wait()
 
 
-def artifact(mode):
-    path = core(mode)
+def artifact(mode, cfg=None, gpus=None):
+    cfg = settings.load() if cfg is None else cfg
+    path = core(mode, settings.profile(mode, cfg).concurrency)
     record = json.loads(path.with_suffix(".json").read_text())
     require(record["mode"] == mode and record["revision"] == REVISION and record["model"] == MODEL and
             (record["engine"], record["recipes"], record["flash"], record["upstream"]) ==
             (ENGINE, RECIPES, FLASH, PIN) and
             record["bytes"] == path.stat().st_size and record["bytes"] > 400 * GIB and
             record["mtime_ns"] == path.stat().st_mtime_ns, "Core missing, incomplete or changed")
+    if gpus is None:
+        # A different mode can still be serving. Check placement without requiring idle GPUs.
+        groups = placement(idle=False)
+        if mode == "tp4":
+            require(all(len(g.split(",")) == 4 for g in groups), "TP4 requires four local cards per node")
+        gpus = groups[0] if mode == "tp4" else ",".join(filter(None, groups))
+    require(record.get("args") == export_args(mode, gpus, cfg),
+            "Export options or GPU placement changed. Check topology and re-export.")
     require(os.access(FLARE, os.X_OK), f"Missing executable {FLARE}")
 
 
@@ -163,11 +197,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=["plan", "check", "serve", "artifact", "peers"])
     ap.add_argument("mode", choices=PORTS)
+    ap.add_argument("--capacity", type=int, choices=settings.TP8)
     args = ap.parse_args()
     mode = args.mode
+    if args.action == "serve" and args.capacity is not None:
+        ap.error("serve must use the shared settings file")
+    cfg = settings.for_capacity(mode, args.capacity)
     if args.action == "artifact":
-        return artifact(mode)
-    cfg = settings.load()
+        return artifact(mode, cfg)
     if args.action == "plan":
         print("SIMULATION ONLY: example GPU numbers, 768 GiB/node")
         instances = plan(mode, ["0,1,2,3", "4,5,6,7"], [(768, 768)] * 2, cfg)
@@ -190,11 +227,7 @@ def main():
             require(not missing, f"CUDA peer access unavailable: {missing}")
             print("CUDA P2P capability OK", i.gpus)
     if args.action == "serve":
-        artifact(mode)
-        receipt = json.loads(core(mode).with_suffix(".json").read_text())
-        from prepare import export_args
-        require(receipt["args"] == export_args(mode, instances[0].gpus),
-                "Export options or GPU placement changed. Check topology and re-export.")
+        artifact(mode, cfg, instances[0].gpus)
         sp.run([FLARE, "doctor"], check=True)
         supervise(cmds)
 

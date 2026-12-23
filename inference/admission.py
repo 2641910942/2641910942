@@ -43,8 +43,9 @@ class Ticket:
 class Admission:
     def __init__(self, ports, limit, workers, queue_limit, api_wait, worker_wait):
         self.ports = tuple(ports)
-        self.limit = limit
-        self.per_port = (limit + len(ports) - 1) // len(ports)
+        ceiling = 2 * settings.TP4.concurrency if len(ports) == 2 else max(settings.TP8)
+        self.limit = min(limit, ceiling)
+        self.per_port = (self.limit + len(ports) - 1) // len(ports)
         self.workers = workers
         self.queue_limit = queue_limit
         self.wait = (api_wait, worker_wait)
@@ -78,8 +79,13 @@ class Admission:
         total, free, cached = (row.get(k, 0) for k in ("total_kv_tokens", "free_kv_tokens", "cached_kv_tokens"))
         if total <= 0 or "free_kv_tokens" not in row or not 0 <= free <= total or not 0 <= cached <= total:
             return
+        # A retiring slot cannot be reused yet. Running requests already count
+        # against this limit, so a gauge of just the free slots would double-charge.
+        slots = min(32, self.per_port)
+        if "active_requests" in row and "free_request_slots" in row:
+            slots = min(self.per_port, row["active_requests"] + row["free_request_slots"])
         with self.condition:
-            self.samples[port] = (sampled, total, min(total, free + cached))
+            self.samples[port] = (sampled, total, min(total, free + cached), slots)
             self.condition.notify_all()
 
     def monitor(self, stop):
@@ -94,12 +100,13 @@ class Admission:
         for port in self.ports:
             active = [t for t, p in self.running.items() if p == port]
             reserved = sum(t.tokens for t in active)
-            sampled, total, usable = self.samples.get(port, (0, 0, 0))
+            sampled, total, usable, slots = self.samples.get(port, (0, 0, 0, 0))
             fresh = total > 0 and now - sampled <= FRESH_SECONDS
             # TP4 has two independent pools. Never lend unused capacity across them.
             ceiling = (24 if len(self.ports) == 1 else 8) * CONTEXT
             budget = min(ceiling, total * 8 // 10) if total else ceiling
             if not fresh:
+                slots = min(self.per_port, 32)
                 budget = min(budget, (16 if len(self.ports) == 1 else 4) * CONTEXT)
             available = budget - reserved
             if fresh:
@@ -107,7 +114,7 @@ class Admission:
                 # separately, without subtracting every running context from free twice.
                 recent = sum(t.tokens for t in active if t.started >= sampled)
                 available = min(available, usable - total // 10 - recent)
-            pools[port] = dict(active=len(active), budget=budget, reserved=reserved,
+            pools[port] = dict(active=len(active), slots=slots, budget=budget, reserved=reserved,
                                available=max(0, available), fresh=fresh)
         return pools
 
@@ -121,7 +128,7 @@ class Admission:
         for t in sorted(self.waiting, key=lambda x: x.worker and now - x.entered < PRIORITY_SECONDS):
             if workers_full and t.worker:
                 continue
-            ports = tuple(p for p in t.ports if pools[p]["active"] < self.per_port
+            ports = tuple(p for p in t.ports if pools[p]["active"] < pools[p]["slots"]
                           and pools[p]["available"] >= t.tokens)
             if ports:
                 return ports if t is candidate else ()

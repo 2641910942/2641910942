@@ -341,13 +341,17 @@ function memoryPlan(mode, settings) {
   const cache = settings[mode].cache * instances;
   return { instances, cache, used: cache + (instances === 1 ? 236.8 : 433.6), min: instances === 1 ? 192 : 256 };
 }
+
+function gatewayLimit(mode, settings) {
+  return Math.min(settings.limit, mode === "tp8" ? settings.tp8.capacity : 32);
+}
 let config = {
-  tp8: { cache: 1024, reserve: 4.5, policy: "balanced" },
+  tp8: { capacity: 64, cache: 1024, reserve: 4.5, policy: "balanced" },
   tp4: { cache: 384, reserve: 2, policy: "balanced" },
   ram: 32,
   cpu: 16,
   jobs: 8,
-  limit: 32,
+  limit: 64,
   queueLimit: 128,
   apiWait: 120,
   workerWait: 600,
@@ -407,7 +411,8 @@ function simulated() {
     power: 316 + ((i * 71 + tick * 3) % 94),
   }));
   const kv = n == 1 ? 34200000 : 21280000;
-  const running = Math.min(config.limit, sum("active"));
+  const limit = gatewayLimit(simMode, config);
+  const running = Math.min(limit, sum("active"));
   const waiting = Math.min(config.queueLimit, sum("active") - running);
   const budget = (n === 1 ? 24 : 8) * 1048576;
   return {
@@ -427,7 +432,7 @@ function simulated() {
     admission: {
       running,
       waiting,
-      limit: config.limit,
+      limit,
       queueLimit: config.queueLimit,
       workerWaiting: Math.min(waiting, config.jobs, 3),
       oldest: waiting ? 1.7 : 0,
@@ -440,7 +445,7 @@ function simulated() {
           const reserved = active * 376832;
           return [
             n === 1 ? 30000 : 30001 + i,
-            { active, budget, reserved, available: budget - reserved, fresh: true },
+            { active, slots: Math.ceil(limit / n), budget, reserved, available: budget - reserved, fresh: true },
           ];
         })
       ),
@@ -831,15 +836,16 @@ function peerTable(compact) {
 function admissionView() {
   const a = state.admission;
   if (!a) return '<p class="note">等待网关上报排队状态。</p>';
+  const slots = Object.values(a.pools).reduce((n, p) => n + (p.slots ?? a.limit), 0);
   const counts = [
-    ["网关执行中", fmt(a.running) + " / " + fmt(a.limit)],
+    ["网关执行中", fmt(a.running) + " / " + fmt(Math.min(slots, a.limit))],
     ["网关等候", fmt(a.waiting) + " / " + fmt(a.queueLimit)],
     ["最长已等", fmt(a.oldest, 1) + " s"],
     ["引擎内部排队", fmt(state.queued)],
   ];
   const rows = Object.entries(a.pools).map(
     ([port, p]) =>
-      `<tr><td>${esc(port)}</td><td>${fmt(p.active)}</td><td>${fmt(p.budget)}</td>
+      `<tr><td>${esc(port)}</td><td>${fmt(p.active)} / ${fmt(p.slots)}</td><td>${fmt(p.budget)}</td>
     <td>${fmt(p.reserved)}</td><td>${fmt(p.available)}</td><td>${p.fresh ? badge("实时", mint) : badge("保守估算", gold)}</td></tr>`
   );
   return `<div class="details">${counts
@@ -847,8 +853,8 @@ function admissionView() {
     .join("")}</div>
     <section class="card pad tablecard" style="margin-bottom:15px">
       <div class="wide title"><h2>动态并发</h2>${detailLink("settings", "队列设置")}</div>
-      ${table(["引擎端口", "执行中", "KV 预算", "预估占用", "可再分配", "指标"], rows)}
-      <p class="note">单位为 Token。调度预算按请求大小和 KV 余量估算，单路窗口始终为 1M。员工等候 ${fmt(a.workerWaiting)} 路。</p>
+      ${table(["引擎端口", "执行 / 上限", "KV 预算", "预估占用", "可再分配", "指标"], rows)}
+      <p class="note">KV 按 Token 估算，单路窗口保持 1M。TP8 缺少实时指标时最多放行 32 路。当前网关配置上限 ${fmt(a.limit)} 路。员工等候 ${fmt(a.workerWaiting)} 路。</p>
       <p class="note">网关启动后　容量拒绝 ${fmt(a.rejected)}　排队超时 ${fmt(a.expired)}　等候中断开 ${fmt(a.cancelled)}</p>
     </section>`;
 }
@@ -1013,6 +1019,9 @@ function renderControls() {
     '">TP8 单实例</button><button data-mode="tp4" class="' +
     (four ? "on" : "") +
     '">双 TP4</button></div>' +
+    (four
+      ? '<p class="note">两组各 16 路，独立计算 KV 余量。</p>'
+      : '<label><div class="wide">TP8 核心规格<select id="capacity"><option value="64">64 路</option><option value="48">48 路</option><option value="32">32 路</option></select></div></label><p class="note" style="margin-bottom:15px">切换前须导出对应核心。只调并发时请用网关滑块。</p>') +
     slider("主机前缀 KV 缓存" + (four ? "（每组）" : ""), "cache", c.cache, 64, four ? 384 : 1024, 32, "GiB") +
     slider("每卡显存预留", "reserve", c.reserve, 1, 8, 0.5, "GiB") +
     '<label><div class="wide">调度策略<select id="policy"><option value="balanced">均衡 · balanced</option><option value="throughput">吞吐优先 · throughput</option></select></div></label><p class="note" style="margin-top:15px">主机缓存与 GPU KV 独立计量。减小显存预留可能导致显存不足。GPU 可用 KV 数量以重启后引擎实测为准。</p></section>' +
@@ -1032,11 +1041,18 @@ function renderControls() {
     (demo ? "模拟应用" : "检查并应用") +
     "</button></div></section>" +
     '<section class="card pad"><h2>动态并发与排队</h2>' +
-    slider("网关总并发上限", "limit", draft.limit, 1, 32, 1, "路") +
+    slider("网关并发目标（两种模式共用）", "limit", draft.limit, 1, 64, 1, "路") +
     slider("最大等候数", "queueLimit", draft.queueLimit, 0, 128, 1, "路") +
     slider("普通请求等待上限", "apiWait", draft.apiWait, 1, 600, 1, "秒") +
     slider("数字员工等待上限", "workerWait", draft.workerWait, 1, 1800, 1, "秒") +
-    '<p class="note">保留 1M 窗口，按各实例 KV 余量动态放行。等候数设为 0 时，超限直接返回 429。更改后需重启网关。</p></section></div></div>';
+    '<p class="note">保留 1M 窗口。实际放行受核心规格、网关目标和 KV 余量共同限制。等候数设为 0 时，超限直接返回 429。更改后需重启网关。</p></section></div></div>';
+  if (!four) {
+    $("capacity").value = c.capacity;
+    $("capacity").onchange = () => {
+      c.capacity = Number($("capacity").value);
+      budget();
+    };
+  }
   $("policy").value = c.policy;
   $("policy").onchange = () => {
     c.policy = $("policy").value;
@@ -1061,7 +1077,9 @@ function renderControls() {
       calc.text +
       "\n\n" +
       calc.changes.join("\n") +
-      "\n\n预计剩余 " +
+      "\n\n本模式并发上限 " +
+      gatewayLimit(mode, draft) +
+      " 路，预计剩余 " +
       fmt(calc.free, 1) +
       " GiB。" +
       (calc.restart ? "暂停接入，等待在途推理完成。重启引擎会清空运行缓存。" : "");
@@ -1089,13 +1107,14 @@ function budget() {
   const changes = [];
   if (mode !== origin) changes.push("模式　" + origin + " → " + mode);
   for (const [p, k] of Object.entries({
+    capacity: "TP8 核心规格",
     cache: "前缀缓存 GiB / 组",
     reserve: "每卡预留 GiB",
     policy: "调度",
     ram: "员工内存 GiB",
     cpu: "CPU 配额",
     jobs: "员工并发",
-    limit: "网关总并发",
+    limit: "网关并发目标",
     queueLimit: "最大等候数",
     apiWait: "普通请求等待秒数",
     workerWait: "员工等待秒数",
@@ -1114,6 +1133,7 @@ function budget() {
           : "";
   const line = (k, v) => '<div class="pair line"><span>' + k + "</span><b>" + v + "</b></div>";
   $("budget").innerHTML =
+    line("本模式并发上限", gatewayLimit(mode, draft) + " 路") +
     line("物理内存", fmt(d.host.total, 1) + " GiB") +
     line("缓存合计", fmt(cache) + " GiB") +
     line("推理预算（含缓存）", fmt(used, 1) + " GiB") +

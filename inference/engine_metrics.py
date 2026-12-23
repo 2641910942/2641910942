@@ -5,7 +5,7 @@ import re
 FIELDS = ("prefill_tokens_total", "generated_tokens_total", "total_kv_tokens", "free_kv_tokens", "cached_kv_tokens",
           "host_cache_memory_bytes", "cache_hits_total", "cache_lookups_total",
           "requests_completed_total", "requests_failed_total", "requests_cancelled_total",
-          "active_requests", "pending_requests", "cache_reused_tokens_total")
+          "active_requests", "free_request_slots", "pending_requests", "cache_reused_tokens_total")
 
 
 def metrics(port):

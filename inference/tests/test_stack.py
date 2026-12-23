@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess as sp
 import tempfile
 import threading
@@ -13,6 +14,7 @@ import gateway
 import prepare
 import probe
 import runtime as rt
+import settings
 
 HERE = Path(__file__).resolve().parents[1]
 KEY = "c" * 64
@@ -30,7 +32,7 @@ def group(csv):
 
 class Planning(unittest.TestCase):
     def test_two_profiles_and_launch_scripts(self):
-        for mode, count, reserve, concurrency in [("tp4", 2, 167.2, 16), ("tp8", 1, 275.2, 32)]:
+        for mode, count, reserve, concurrency in [("tp4", 2, 167.2, 16), ("tp8", 1, 275.2, 64)]:
             instances = rt.plan(mode, group(cards()), RAM)
             self.assertEqual(len(instances), count)
             self.assertEqual(instances[0].projected_free_ram_gib, reserve)
@@ -45,6 +47,44 @@ class Planning(unittest.TestCase):
             self.assertNotIn("1017", s)
             self.assertIn("1214", s)
             self.assertIn("--host 127.0.0.1", s)
+
+    def test_export_and_launch_match_each_tp8_capacity(self):
+        files = set()
+        for size, tokens, graph, budget in [(32, 256, 96, 160), (48, 320, 112, 240), (64, 320, 112, 240)]:
+            cfg = dict(settings.DEFAULT, tp8=dict(settings.DEFAULT["tp8"], capacity=size))
+            instance, = rt.plan("tp8", group(cards()), RAM, cfg)
+            args = prepare.export_args("tp8", instance.gpus, cfg)
+            self.assertEqual(args[args.index("--max-concurrency")+1], str(size))
+            self.assertEqual(args[args.index("--speculative-token-capacity")+1], str(tokens))
+            self.assertEqual(args[args.index("--speculative-graph-budget")+1], str(graph))
+            cmd = sp.check_output([HERE / "start-tp8.sh", "--plan", str(size)], text=True)
+            self.assertIn(f"--max-concurrency {size} ", cmd)
+            self.assertIn(f"--mtp-max-verification-token-budget {budget} ", cmd)
+            self.assertIn(str(rt.core("tp8", size)), cmd)
+            files.add(rt.core("tp8", size))
+        self.assertEqual(len(files), 3)
+        self.assertEqual(rt.core("tp8", 32).name, rt.MODEL + "-tp8.safetensors")
+        for mode, action, size in [("tp8", "--plan", 56), ("tp4", "--plan", 32), ("tp8", "--start", 64)]:
+            self.assertEqual(sp.run([HERE / f"start-{mode}.sh", action, str(size)]).returncode, 2)
+
+    def test_preflight_checks_export_args_before_switch(self):
+        with (tempfile.TemporaryDirectory() as home, patch.object(rt, "ROOT", Path(home)),
+              patch.object(rt, "GIB", 1), patch.object(rt, "FLARE", Path("/bin/true")),
+              patch.object(rt, "placement", return_value=group(cards())) as placement):
+            path = rt.core("tp8", 48)
+            path.parent.mkdir()
+            path.write_bytes(bytes(401))
+            cfg = dict(settings.DEFAULT, tp8=dict(settings.DEFAULT["tp8"], capacity=48))
+            gpus = ",".join(group(cards()))
+            record = dict(mode="tp8", model=rt.MODEL, revision=rt.REVISION, engine=rt.ENGINE, recipes=rt.RECIPES,
+                          flash=rt.FLASH, upstream=rt.PIN, bytes=401, mtime_ns=path.stat().st_mtime_ns)
+            for args in [rt.export_args("tp8", gpus, settings.DEFAULT), rt.export_args("tp8", "0,1,2,3,4,5,6,7", cfg)]:
+                settings.write_json(path.with_suffix(".json"), dict(record, args=args))
+                with self.assertRaisesRegex(ValueError, "Export options"):
+                    rt.artifact("tp8", cfg)
+            settings.write_json(path.with_suffix(".json"), dict(record, args=rt.export_args("tp8", gpus, cfg)))
+            rt.artifact("tp8", cfg)
+            placement.assert_called_with(idle=False)
 
     def test_invalid_inventory(self):
         for data in ("", cards().replace(", 0, 12.0", ", 2049, 12.0"),
@@ -75,7 +115,7 @@ class Planning(unittest.TestCase):
             target.parent.mkdir()
             target.with_suffix(".json").write_text('{"mode":"tp4"}')
             with self.assertRaises(ValueError):
-                rt.artifact("tp8")
+                rt.artifact("tp8", settings.DEFAULT)
 
     def test_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,6 +182,13 @@ class API(unittest.TestCase):
                              {"Authorization": "Bearer " + KEY})
                 self.assertEqual(conn.getresponse().status, 400)
                 conn.close()
+
+    def test_benchmark_peaks_distinguish_waiting_from_execution(self):
+        with (patch.object(probe, "wait", side_effect=[SimpleNamespace(not_done=True), SimpleNamespace(not_done=False)]),
+              patch.object(settings, "live_gateway", return_value=dict(mode="tp4", time=10, admission=dict(running=31, waiting=33))),
+              patch.object(probe.engine_metrics, "metrics", side_effect=[dict(active_requests=10), dict(active_requests=15)])):
+            self.assertEqual(probe.sample_load("tp4", [], 9), dict(engine_peak=25, gateway_peak=31, queue_peak=33))
+        self.assertEqual(probe.sample_load("tp8", [], 0), dict(engine_peak=None, gateway_peak=None, queue_peak=None))
 
     def test_other_model_not_published(self):
         with live(ThreadingHTTPServer(("127.0.0.1", 0), FakeBackend)) as node:

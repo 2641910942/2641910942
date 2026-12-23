@@ -8,10 +8,13 @@ case "$mode" in
     tp8) other=tp4 ;;
     *) exit 2 ;;
 esac
-[[ $# -le 2 ]] || exit 2
+override=()
+if (( $# > 2 )); then
+    [[ $# == 3 && $mode == tp8 && $action =~ ^--(plan|check)$ && $3 =~ ^(32|48|64)$ ]] || exit 2
+    override=(--capacity "$3")
+fi
 case "$action" in
-    --plan) exec python3 -B runtime.py plan "$mode" ;;
-    --check) exec python3 -B runtime.py check "$mode" ;;
+    --plan|--check) exec python3 -B runtime.py "${action#--}" "$mode" "${override[@]}" ;;
     --start|--switch|--stop|--status) ;;
     *) echo 'Use --plan, --check, --start, --switch, --stop or --status' >&2; exit 2 ;;
 esac
@@ -43,6 +46,7 @@ restore=
 if running "$other"; then
     [[ $action == --switch ]] || { echo "Drain $other first, then use --switch" >&2; exit 1; }
     runuser -u hf-api -- /usr/bin/python3 -B probe.py "$other"
+    runuser -u hf -- /usr/bin/python3 -B runtime.py artifact "$other"
     restore=$other
     stop_mode "$other"
 fi
