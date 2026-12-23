@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN" data-mode="demo">
 <head><meta charset="utf-8"><link rel="icon" href="data:,"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>1214 推理控制台</title>
+<title>推理控制台</title>
 <style>
 :root{color-scheme:light;--bg:#f4f7fb;--card:#ffffff;--edge:#dfe6ef;--ink:#142238;--muted:#56687f;--mint:#007869;--blue:#235fcb;--violet:#7045c7;--gold:#995409}
 *{box-sizing:border-box}
@@ -36,7 +36,14 @@ nav .count{font-size:11px;color:#3b526c;background:#eef2f8;border-radius:6px;pad
 #host .foot{font-size:11px;color:#5d6e85;line-height:1.9}
 main{margin-left:202px;padding:25px 30px 32px;max-width:1960px}
 header{gap:16px;margin-bottom:21px}
-header .sub{margin-top:6px;font-size:13px}
+header .sub{margin-top:6px;font-size:13px;overflow-wrap:anywhere}
+header>div{min-width:0}
+header .actions{flex-shrink:0}
+#picker{display:flex;align-items:center;gap:10px;color:var(--muted);font-size:13px;margin-bottom:15px}
+#target{min-width:0;max-width:min(480px,75vw);text-overflow:ellipsis}
+.observed{overflow-wrap:anywhere}
+.observed p{margin:12px 0}
+.observed .pair{flex-wrap:wrap}
 .actions{gap:8px;flex-wrap:wrap}
 .primary{background:var(--mint);color:#ffffff;border-color:transparent;font-weight:600}
 .primary:hover{background:#005e54;color:#ffffff}
@@ -234,6 +241,7 @@ dialog p{margin:18px 0;line-height:1.8;color:#3b4e63;white-space:pre-line}
     <div id="host"></div>
   </aside>
   <main>
+    <label id="picker" hidden>查看模型<select id="target"></select></label>
     <header class="wide">
       <div>
         <div class="flex">
@@ -267,7 +275,10 @@ dialog p{margin:18px 0;line-height:1.8;color:#3b4e63;white-space:pre-line}
 const $ = (id) => document.getElementById(id),
   q = (s) => document.querySelectorAll(s);
 const demo = document.documentElement.dataset.mode === "demo";
-const model = "DeepSeek-V4.1-Flash-1214";
+const demoCatalog = [
+  { key: "native", model: "DeepSeek-V4.1-Flash-1214", managed: true },
+  { key: "chat", model: "example/chat-32b", managed: false, metrics: "vllm" },
+];
 const paths = {
   access: "M14 14a6 6 0 1 0-4-4L3 17v4h4v-3h3v-2zM17 7h.01",
   copy: "M8 8h12v13H8zM4 16H3V3h12v1",
@@ -360,7 +371,7 @@ let simMode = "tp8",
   tick = 0,
   simTokens = 128463092;
 let simAccess = { base: "http://127.0.0.1:8000/v1", client: "", keyId: "29ea8cf41d70" };
-function simulated() {
+function simulated(target = "native") {
   const now = Math.floor(Date.now() / 1000),
     { instances: n, cache, used } = memoryPlan(simMode, config);
   const curve = (x, offset = 0) =>
@@ -410,6 +421,16 @@ function simulated() {
     total: 86016,
     power: 316 + ((i * 71 + tick * 3) % 94),
   }));
+  const host = { total: 1536, free: 1536 - used - config.ram * 0.42, workers: config.ram * 0.42 };
+  if (target === "chat") {
+    const rows = history.map(([t, p, g, , , total]) => [t, Math.round(p / 6), Math.round(g / 4), null, null, Math.round(total / 4)]);
+    const [, prefill, decode, , , tokens] = rows.at(-1);
+    return {
+      target, catalog: demoCatalog, time: now, history: rows, host, gpus,
+      prefill, decode, tokens, active: 4, queued: 2, online: true, note: "模拟服务已连接",
+      access: { base: "http://127.0.0.1:8200/v1", client: "" },
+    };
+  }
   const kv = n == 1 ? 34200000 : 21280000;
   const limit = gatewayLimit(simMode, config);
   const running = Math.min(limit, sum("active"));
@@ -471,7 +492,7 @@ function simulated() {
         generated_tokens_total: Math.floor(simTokens / n),
       },
     })),
-    host: { total: 1536, free: 1536 - used - config.ram * 0.42, workers: config.ram * 0.42 },
+    host, target, catalog: demoCatalog,
   };
 }
 
@@ -500,7 +521,20 @@ function init() {
     paintHeader();
     if (!paused) load();
   };
-  $("action").onclick = () => go(page == "settings" ? "overview" : "settings");
+  $("action").onclick = () => {
+    const next = state.profile.managed ? "settings" : "access";
+    go(page === next ? "overview" : next);
+  };
+  $("target").onchange = () => {
+    const target = $("target").value;
+    $("target").value = state.target;
+    if (posting || loading || target === state.target) return;
+    const dirty = (page === "settings" && (mode !== origin || JSON.stringify(draft) !== JSON.stringify(base))) ||
+      ($("newKey") && ($("newKey").value || $("baseUrl").value !== (initialAccess?.base || "") ||
+        $("clientUrl").value !== (initialAccess?.client || "")));
+    if (dirty && !window.confirm("切换模型会放弃当前未提交的修改，继续吗？")) return;
+    load(true, target);
+  };
   $("tryDemo").onclick = () => location.assign("/demo");
   $("signin").onsubmit = (e) => {
     e.preventDefault();
@@ -535,6 +569,8 @@ function init() {
 }
 
 function go(k) {
+  if (!state.profile.managed && (k === "settings" || k === "users" ||
+      (k === "trend" && state.profile.metrics === "none"))) return;
   page = k;
   filter = "";
   window.scrollTo(0, 0);
@@ -560,6 +596,7 @@ async function request(path, options = {}) {
   });
   if (r.status === 401) {
     key = "";
+    state = null;
     $("content").replaceChildren();
     page = "overview";
     $("login").hidden = false;
@@ -571,12 +608,30 @@ async function request(path, options = {}) {
   return obj;
 }
 
-async function load(force = false) {
+async function load(force = false, target = state?.target) {
   if (loading || (!force && paused) || (!demo && !key)) return;
+  const switching = !!state && state.target !== target;
   loading = true;
+  $("target").disabled = true;
+  if (switching) $("app").inert = true;
   try {
-    state = demo ? simulated() : await request("/api/state?span=" + span);
-    if (!state.host) throw Error("正在等待第一批采样…");
+    const query = new URLSearchParams({ span });
+    if (target) query.set("target", target);
+    const next = demo ? simulated(target) : await request("/api/state?" + query);
+    if (!next.host || !next.time) throw Error("正在等待第一批采样…");
+    next.profile = next.catalog.find((item) => item.key === next.target);
+    if (!next.profile || (target && next.target !== target)) throw Error("模型清单已变更，请刷新页面");
+    if (!state || switching || JSON.stringify(state.catalog) !== JSON.stringify(next.catalog)) {
+      $("target").replaceChildren(...next.catalog.map((item) =>
+        new Option(item.model + " · " + (item.managed ? "可管理" : item.key + " · 只读"), item.key)));
+      $("target").value = next.target;
+      $("picker").hidden = next.catalog.length < 2;
+      page = "overview";
+      initialAccess = draft = base = null;
+      awaitingAccess = false;
+      $("content").replaceChildren();
+    }
+    state = next;
     $("login").hidden = true;
     $("app").hidden = false;
     render(false);
@@ -589,6 +644,8 @@ async function load(force = false) {
     }
   } finally {
     loading = false;
+    $("target").disabled = false;
+    $("app").inert = false;
   }
 }
 
@@ -596,24 +653,31 @@ async function load(force = false) {
 function paintHeader() {
   const d = state;
   if (!d) return;
-  q("nav button").forEach((b) => b.classList.toggle("on", b.dataset.nav === page));
+  const managed = d.profile.managed;
+  q("nav button").forEach((b) => {
+    const tab = b.dataset.nav;
+    b.hidden = !managed && (tab === "users" || tab === "settings" || (tab === "trend" && d.profile.metrics === "none"));
+    b.classList.toggle("on", tab === page);
+  });
   $("title").textContent = tabs[page];
   $("count").textContent = fmt(d.tcp);
   const status = d.maintenance
     ? badge("维护中", gold)
     : d.stale || !d.online
       ? badge("数据异常", "#bd2945")
-      : badge(dot(mint) + "运行中");
+      : badge(dot(mint) + (managed ? "运行中" : "已连接"));
   $("status").innerHTML = (demo ? badge("模拟数据", gold) + " " : "") + status;
   $("meta").innerHTML =
-    model +
+    esc(d.profile.model) +
     "　" +
-    badge(d.mode === "tp8" ? "TP8 · 单实例" : d.mode === "tp4" ? "双 TP4" : "未连接", blue) +
+    (managed ? badge(d.mode === "tp8" ? "TP8 · 单实例" : d.mode === "tp4" ? "双 TP4" : "未连接", blue)
+      : badge("只读 · 主机资源共享", violet)) +
     "　" +
     (d.gpus.length ? d.gpus.length + " × RTX PRO 6000D" : "GPU 未采集");
   $("stamp").textContent = (paused ? "已暂停" : "更新于") + " " + clock(d.time);
   $("pause").innerHTML = icon(paused ? "play" : "pause", 15) + (paused ? "继续" : "暂停");
-  $("action").innerHTML = page == "settings" ? icon("overview") + "返回总览" : icon("settings") + "调整参数";
+  $("action").innerHTML = page === (managed ? "settings" : "access") ? icon("overview") + "返回总览"
+    : managed ? icon("settings") + "调整参数" : icon("access") + "API 接入";
   const h = d.host,
     w = d.gpus.map((g) => g.power),
     watts = w.length && w.every((v) => v != null) ? w.reduce((a, b) => a + b, 0) : null;
@@ -623,7 +687,7 @@ function paintHeader() {
     "<b>主机资源</b></div>" +
     [
       ["主机内存", fmt(h.total - h.free) + " / " + fmt(h.total) + " G", 100 * (1 - h.free / h.total), blue],
-      ["数字员工", fmt(h.workers, 1) + " / " + d.config.ram + " G", (100 * h.workers) / d.config.ram, violet],
+      ...(managed ? [["数字员工", fmt(h.workers, 1) + " / " + d.config.ram + " G", (100 * h.workers) / d.config.ram, violet]] : []),
     ]
       .map(([k, v, r, c]) => '<div class="pair">' + k + "<b>" + v + "</b></div>" + meter(r, c))
       .join("") +
@@ -641,6 +705,7 @@ function changeBlocker() {
 
 function render(first) {
   paintHeader();
+  if (!state.profile.managed) return renderObserver(first);
   const d = state,
     j = d.job;
   if (j.status === "running") alertText("应用中 · " + j.message);
@@ -693,14 +758,56 @@ function render(first) {
   if ($("peers")) showPeers();
 }
 
+function renderObserver(first) {
+  const d = state;
+  alertText(d.stale ? "采样已过期，请检查面板和模型服务。" : d.online ? "" : d.note, "failed");
+  if (page === "gpu") {
+    $("content").innerHTML = gpuTable(false);
+    return;
+  }
+  const info = `<section class="card pad observed">
+    <div class="wide title"><h2>模型服务</h2>${badge("只读", violet)}</div>
+    <p>${esc(d.note)}</p>
+    <small>本机接口</small><p>${esc(d.access.base)}</p>
+    <div class="pair">吞吐指标<b>${d.profile.metrics === "vllm" ? "vLLM" : "未配置"}</b></div>
+    <p class="note">面板只核对模型列表和已启用的指标。GPU 与内存为整机用量。</p>
+    </section>`;
+  if (page === "access") {
+    if (first || !$("snippet")) {
+      $("content").innerHTML = `<div class="halves access">
+        <section class="card pad"><div class="wide title"><h2>接入信息</h2>${badge("只读", violet)}</div>
+        <div id="activeDetails"></div>
+        <p class="note">使用该服务自己的 API 密钥。示例适用于支持 Chat Completions 的模型。</p></section>
+        ${clientExample()}</div>`;
+      bindClient();
+    }
+    paintClient();
+    return;
+  }
+  if (d.profile.metrics === "none") {
+    $("content").innerHTML = `<div class="halves">${info}${gpuTable(true)}</div>`;
+    return;
+  }
+  $("content").innerHTML = summaryCards(d) + `<div class="cols">${plot()}${info}</div>` +
+    (page === "trend" ? historyTable() : gpuTable(true));
+  if ($("csv")) $("csv").onclick = exportHistory;
+  paintCharts();
+}
+
 function summaryCards(d) {
   function card(id, name, value, unit, caption, color, column) {
     return `<article class="card stat" style="--color:${color}">
       <div class="label">${icon(id)}${name}</div>
       <div class="num"><strong>${value}</strong><small>${unit}</small></div>
-      <small>${caption}</small><canvas class="spark" data-f="${column}" data-color="${color}"></canvas>
+      <small>${caption}</small>${column ? `<canvas class="spark" data-f="${column}" data-color="${color}"></canvas>` : ""}
     </article>`;
   }
+  if (!d.profile.managed) return `<div class="stats">
+    ${card("users", "执行中", fmt(d.active), "请求", "等候 " + fmt(d.queued), blue)}
+    ${card("trend", "输入速度", fmt(d.prefill), "tok/s", "模型提示词计数", mint, 1)}
+    ${card("output", "生成速度", fmt(d.decode), "tok/s", "模型生成计数", violet, 2)}
+    ${card("token", "累计生成 Token", short(d.tokens), "", fmt(d.tokens) + " tokens", gold, 5)}
+  </div>`;
   return `<div class="stats">
     ${card("users", "当前连接", fmt(d.tcp), "TCP", `在途 ${fmt(d.inflight)}　·　员工 ${fmt(d.workers)}`, blue, 3)}
     ${card("trend", "Prefill 速度", fmt(d.prefill), "tok/s", "不含已复用的前缀", mint, 1)}
@@ -713,7 +820,7 @@ function exportHistory() {
   const header = "unix,prefill_tps,decode_tps,tcp,hit_pct,generated_tokens_total";
   const csv = [header, ...state.history.map((row) => row.join(","))].join("\n");
   const link = document.createElement("a");
-  link.download = (demo ? "demo-" : "") + "hf-metrics.csv";
+  link.download = (demo ? "demo-" : "") + (state.profile.managed ? "" : state.target + "-") + "hf-metrics.csv";
   link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
@@ -772,14 +879,17 @@ function table(headers, rows, id = "") {
 }
 
 function historyTable() {
+  const managed = state.profile.managed;
+  const columns = managed ? ["时间", "预填 tok/s", "生成 tok/s", "连接均值", "命中率"]
+    : ["时间", "输入 tok/s", "生成 tok/s", "累计生成 Token"];
   const rows = [...state.history].reverse().map(
-    ([ts, pre, gen, tcp, hit]) =>
+    ([ts, pre, gen, tcp, hit, tokens]) =>
       `<tr><td>${new Date(ts * 1000).toLocaleString("zh-CN")}</td><td>${fmt(pre)}</td>
-      <td>${fmt(gen)}</td><td>${fmt(tcp, 1)}</td><td>${fmt(hit, 1)}%</td></tr>`
+      <td>${fmt(gen)}</td>${managed ? `<td>${fmt(tcp, 1)}</td><td>${fmt(hit, 1)}%</td>` : `<td>${fmt(tokens)}</td>`}</tr>`
   );
   return `<section class="card pad">
     <div class="wide"><h2>采样记录</h2><button id="csv">${icon("download")}导出 CSV</button></div>
-    ${table(["时间", "预填 tok/s", "生成 tok/s", "连接均值", "命中率"], rows)}
+    ${table(columns, rows)}
   </section>`;
 }
 
@@ -1013,7 +1123,7 @@ function renderControls() {
   }
   $("content").innerHTML =
     '<div class="halves controls" id="cfg"><div><section class="card pad"><div class="wide"><h2>推理参数</h2>' +
-    badge("仅限 1214", mint) +
+    badge("原生服务", mint) +
     '</div><div class="tabs"><button data-mode="tp8" class="' +
     (!four ? "on" : "") +
     '">TP8 单实例</button><button data-mode="tp4" class="' +
@@ -1031,7 +1141,7 @@ function renderControls() {
     slider("员工共享并发上限", "jobs", draft.jobs, 1, 24, 1, "路") +
     '<p class="note">资源组仅约束接入 hfworkers.slice 的容器。员工请求同时占用网关总额度。</p></section>' +
     '<section class="card pad"><div class="wide"><h2>模型接入</h2><button class="ghost" data-nav="access">管理地址与 Key →</button></div><p>' +
-    model +
+    esc(state.profile.model) +
     '</p><br><small>主机 Base URL</small><p style="overflow-wrap:anywhere">' +
     esc(state.access?.base || "等待网关") +
     "</p><br><small>员工 Base URL（专用网桥）</small><p>" +
@@ -1091,7 +1201,7 @@ function renderControls() {
 
 function payload() {
   const config = { ...draft, tp4: base.tp4, tp8: base.tp8, [mode]: draft[mode] };
-  return { config, mode, from: origin, before: base };
+  return { target: state.target, config, mode, from: origin, before: base };
 }
 
 function budget() {
@@ -1161,7 +1271,8 @@ function budget() {
 
 async function submit() {
   $("confirm").close();
-  if ($("review").disabled) return;
+  if (!state.profile.managed || posting || $("review").disabled) return;
+  posting = true;
   $("review").disabled = true;
   const p = payload();
   try {
@@ -1175,7 +1286,9 @@ async function submit() {
     go("overview");
   } catch (e) {
     alertText(e.message);
-    budget();
+    if (page === "settings") budget();
+  } finally {
+    posting = false;
   }
 }
 
@@ -1189,6 +1302,26 @@ function randomHex(size) {
   return Array.from(crypto.getRandomValues(new Uint8Array(size)), (byte) =>
     byte.toString(16).padStart(2, "0")
   ).join("");
+}
+
+function clientExample() {
+  return `<section class="card pad">
+   <div class="wide title"><h2>客户端示例</h2><div class="tabs"><button id="usePython">Python</button><button id="useCurl">cURL</button></div></div>
+   <pre class="snippet" id="snippet"></pre>
+   <div class="wide"><small>从环境变量读取 OPENAI_API_KEY</small><button id="copyCode" class="ghost">${icon("copy", 15)}复制代码</button></div>
+  </section>`;
+}
+
+function bindClient() {
+  $("copyCode").onclick = () => copyValue("copyCode", $("snippet").textContent);
+  $("usePython").onclick = () => {
+    codeTab = "python";
+    paintClient();
+  };
+  $("useCurl").onclick = () => {
+    codeTab = "curl";
+    paintClient();
+  };
 }
 
 function renderAccess() {
@@ -1220,11 +1353,7 @@ function renderAccess() {
    <p class="note">测试使用当前主机网关，检查鉴权、模型名称和流式返回。测试不访问 HTTPS 别名。</p>
    <p id="lastCheck" class="note"></p>
   </section>
-  <section class="card pad">
-   <div class="wide title"><h2>客户端示例</h2><div class="tabs"><button id="usePython">Python</button><button id="useCurl">cURL</button></div></div>
-   <pre class="snippet" id="snippet"></pre>
-   <div class="wide"><small>从环境变量读取 OPENAI_API_KEY</small><button id="copyCode" class="ghost">${icon("copy", 15)}复制代码</button></div>
-  </section>
+  ${clientExample()}
   <section class="card pad"><div class="wide title"><h2>Docker 数字员工</h2>${badge("独立入口", violet)}</div>
    <div class="copyline divider">${workerUrl}<button id="copyWorker" class="ghost">${icon("copy", 15)}复制</button></div>
    <p class="note">仅限专用网桥。容器从 WORKER_KEY_FILE 读取员工密钥。</p>
@@ -1254,15 +1383,7 @@ function renderAccess() {
   };
   $("copyKey").onclick = () => copyValue("copyKey", $("newKey").value);
   $("copyWorker").onclick = () => copyValue("copyWorker", workerUrl);
-  $("copyCode").onclick = () => copyValue("copyCode", $("snippet").textContent);
-  $("usePython").onclick = () => {
-    codeTab = "python";
-    paintClient();
-  };
-  $("useCurl").onclick = () => {
-    codeTab = "curl";
-    paintClient();
-  };
+  bindClient();
   $("undoAccess").onclick = renderAccess;
   $("testAccess").onclick = () => sendAccess("test");
   $("applyAccess").onclick = () => {
@@ -1357,8 +1478,8 @@ function updateAccess() {
 }
 
 function paintClient() {
-  const a = state.access;
-  $("keyId").textContent = a?.keyId || "—";
+  const a = state.access, model = state.profile.model;
+  if ($("keyId")) $("keyId").textContent = a?.keyId || "—";
   const url = a?.client || a?.base || "—";
   const details = [
     ["主机监听", a?.base || "—"],
@@ -1381,7 +1502,7 @@ function paintClient() {
     .join("");
   details.forEach((r, i) => ($("copyField" + i).onclick = () => copyValue("copyField" + i, r[1])));
   const j = state.job;
-  $("lastCheck").textContent = j.time && !state.pending ? "最近操作 · " + clock(j.time) + "　" + j.message : "";
+  if ($("lastCheck")) $("lastCheck").textContent = j?.time && !state.pending ? "最近操作 · " + clock(j.time) + "　" + j.message : "";
   $("usePython").classList.toggle("on", codeTab === "python");
   $("useCurl").classList.toggle("on", codeTab === "curl");
   $("snippet").textContent =
@@ -1400,6 +1521,7 @@ function paintClient() {
 
 async function sendAccess(action) {
   $("confirm").close();
+  if (!state.profile.managed) return;
   const x = updateAccess();
   if ($(action === "test" ? "testAccess" : "applyAccess").disabled) return;
   posting = true;
@@ -1416,7 +1538,7 @@ async function sendAccess(action) {
         message: action === "test" ? "模拟测试完成，未访问真机" : "已模拟应用，未修改真机",
       };
     } else {
-      const body = { action, before: initialAccess, from: accessMode };
+      const body = { target: state.target, action, before: initialAccess, from: accessMode };
       if (action === "access")
         Object.assign(body, {
           access: { base: x.base, client: x.client },

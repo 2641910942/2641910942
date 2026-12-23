@@ -15,6 +15,7 @@ from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import panel
+import panel_models
 import settings as s
 from test_access import AccessFlow, control, free_base, probe, access
 
@@ -36,6 +37,15 @@ def demo(page):
         assert "模拟数据" in page.inner_text("#status")
         assert page.text_content(".side > :first-child") == "运行监控"
         assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "light"
+        page.select_option("#target", "chat")
+        expect(page.locator("#meta")).to_contain_text("只读")
+        expect(page.locator('nav [data-nav="settings"]')).to_be_hidden()
+        page.click('nav [data-nav="trend"]')
+        expect(page.locator("#csv")).to_be_visible()
+        page.click("#action")
+        expect(page.locator("#snippet")).to_contain_text("example/chat-32b")
+        assert not page.locator("#newKey").count()
+        page.select_option("#target", "native")
         page.click("#action")
         assert "243.2" in page.inner_text("#budget")
         assert page.input_value("#capacity") == page.input_value("#limit") == "64"
@@ -108,7 +118,11 @@ def admin(page, tmp):
         with patch.object(panel, "host", return_value=dict(total=1536, workers=10, free=240)), \
                 patch.object(panel, "metrics", return_value=fake_metrics), patch.object(panel, "gpus", return_value=[]):
             collector.sample()
-        with live(panel.server(collector, token, 0)) as url:
+        target = panel_models.Model("demo", "local/" + "x" * 110, 8200, client="https://chat.example.com/v1")
+        observer = panel.Observer(tmp, target, {}, collector)
+        with patch.object(panel_models, "probe", return_value=(True, "模型 ID 已核对", {})):
+            observer.sample()
+        with live(panel.server(collector, token, 0, extra=[observer])) as url:
             page.goto(url)
             page.click("#tryDemo")
             assert "模拟数据" in page.inner_text("#status")
@@ -119,6 +133,20 @@ def admin(page, tmp):
             s.DRAIN.touch()
             page.fill("#password", token)
             page.click("#signin button")
+            expect(page.locator("#status")).to_contain_text("维护中")
+            page.select_option("#target", "demo")
+            expect(page.locator("#status")).to_contain_text("已连接")
+            expect(page.locator("#meta")).to_contain_text(target.model)
+            for tab in ("settings", "users", "trend"):
+                expect(page.locator(f'nav [data-nav="{tab}"]')).to_be_hidden()
+            page.click("#action")
+            page.click("#useCurl")
+            expect(page.locator("#snippet")).to_contain_text(target.model)
+            expect(page.locator("#snippet")).to_contain_text(target.client)
+            assert not page.locator("#applyAccess").count()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert not s.JOB.exists()
+            page.select_option("#target", "native")
             expect(page.locator("#status")).to_contain_text("维护中")
             page.click("#action")
             page.fill("#cache", "960")
@@ -141,6 +169,7 @@ def gateway_ui(page):
         page.fill("#password", flow.admin)
         page.click("#signin button")
         page.click('nav [data-nav="access"]')
+        expect(page.locator("#picker")).to_be_hidden()
         base = free_base()
         page.fill("#baseUrl", base)
         page.click("#generateKey")
@@ -219,4 +248,4 @@ if __name__ == "__main__":
         gateway_ui(page)
         browser.close()
         assert not errors, errors
-        print("Desktop, mobile, demo, login and configuration OK")
+        print("Desktop, mobile, demo, login, model switching and configuration OK")

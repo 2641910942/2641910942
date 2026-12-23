@@ -11,9 +11,10 @@ import sqlite3
 import subprocess
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import access
+import panel_models
 from engine_metrics import metrics
 import settings as s
 from settings import GIB, PORTS, host
@@ -96,11 +97,15 @@ class Collector:
         row.update(mode=mode, admission=live.get("admission"), tcp=live.get("tcp"), workers=live.get("workers"), inflight=live.get("active"),
                    engines=[dict(port=p, ok="generated_tokens_total" in m, metrics=m) for p, m in data.items()])
         row["online"] = bool(data) and all(e["ok"] for e in row["engines"])
+        self.save(row)
+        self.latest = dict(row, gpus=gpus(), host=host(), peers=live.get("peers", []))
+
+    def save(self, row):
+        now = row["time"]
         with closing(sqlite3.connect(self.db)) as cx, cx:
             cx.execute("INSERT OR REPLACE INTO history VALUES (?,?)", (now, json.dumps(row)))
             cx.execute("DELETE FROM history WHERE ts < ?", (now - 86400,))
         self.previous = row
-        self.latest = dict(row, gpus=gpus(), host=host(), peers=live.get("peers", []))
 
     def run(self):
         while True:
@@ -111,14 +116,17 @@ class Collector:
                 print("Sample error", type(exc).__name__, flush=True)
             time.sleep(max(1, 5 - (time.monotonic() - start)))
 
-    def view(self, span):
-        now = int(time.time())
+    def history(self, span, now):
         with closing(sqlite3.connect(self.db)) as cx, cx:
-            points = cx.execute("""SELECT max(ts), avg(json_extract(data,'$.prefill')),
+            return cx.execute("""SELECT max(ts), avg(json_extract(data,'$.prefill')),
                 avg(json_extract(data,'$.decode')), avg(json_extract(data,'$.tcp')),
                 avg(json_extract(data,'$.hit')), max(json_extract(data,'$.tokens'))
                 FROM history WHERE ts>=? GROUP BY ts/? ORDER BY 1""",
                                 (now - span, max(5, span // 120))).fetchall()
+
+    def view(self, span):
+        now = int(time.time())
+        points = self.history(span, now)
         current = access.snapshot(s.live_gateway())
         try:
             age = max(0, now - s.JOB.stat().st_mtime)
@@ -129,10 +137,49 @@ class Collector:
                     pending=age is not None, pendingAge=age, stale=now - self.latest.get("time", 0) > 15)
 
 
-def server(collector, key, port=8787):
+class Observer(Collector):
+    """One private database per deployment. Share only the physical machine sample."""
+
+    def __init__(self, directory, target, headers, machine=None):
+        super().__init__(directory / target.history)
+        self.target = target
+        self.headers = headers
+        self.machine = machine
+
+    def sample(self):
+        online, note, counters = panel_models.probe(self.target, self.headers)
+        row = aggregate({self.target.port: counters}, self.previous, int(time.time()))
+        row.update(online=online, note=note)
+        self.save(row)
+        if self.machine is None:
+            row.update(gpus=gpus(), host=host())
+        self.latest = row
+
+    def view(self, span):
+        now = int(time.time())
+        latest = self.latest
+        machine = self.machine.latest if self.machine else latest
+        fresh = now - machine.get("time", 0) <= 15
+        return dict(latest, history=self.history(span, now), access=self.target.address,
+                    host=machine.get("host"), gpus=machine.get("gpus", []) if fresh else [],
+                    stale=not fresh or now - latest.get("time", 0) > 15)
+
+
+def server(collector, key, port=8787, *, extra=()):
     if not re.fullmatch("[0-9a-f]{64}", key):
         raise ValueError("A separate management key is required")
     submitting = threading.Lock()
+    sources = {}
+    catalog = []
+    if collector is not None:
+        from runtime import MODEL
+        sources["native"] = collector
+        catalog.append(dict(key="native", model=MODEL, managed=True))
+    for observer in extra:
+        target = observer.target
+        sources[target.key] = observer
+        catalog.append(dict(key=target.key, model=target.model, managed=False, metrics=target.metrics))
+    default = next(iter(sources), None)
 
     def access_job(req, latest):
         live = s.live_gateway()
@@ -187,7 +234,13 @@ def server(collector, key, port=8787):
                 return self.reply({"error": "需要独立管理密钥"}, 401)
             if url.path != "/api/state":
                 return self.reply({}, 404)
-            self.reply(collector.view({"span=3600": 3600, "span=86400": 86400}.get(url.query, 300)))
+            params = parse_qs(url.query, keep_blank_values=True)
+            keys = params.get("target", [default])
+            if len(keys) != 1 or keys[0] not in sources:
+                return self.reply({"error": "模型未注册，请刷新页面核对清单"}, 404)
+            span = {"3600": 3600, "86400": 86400}.get(params.get("span", [""])[0], 300)
+            data = sources[keys[0]].view(span)
+            self.reply(dict(data, target=keys[0], catalog=catalog))
 
         def do_POST(self):
             if not self.authorized():
@@ -202,6 +255,11 @@ def server(collector, key, port=8787):
                 if not 1 <= length <= 4096:
                     raise ValueError("无效请求")
                 req = json.loads(self.rfile.read(length))
+                if not isinstance(req, dict):
+                    raise ValueError("无效的请求参数")
+                # Legacy clients omit target only on a single, native installation.
+                if collector is None or req.get("target", None if extra else "native") != "native":
+                    return self.reply({"error": "仅允许修改明确选中的原生服务"}, 403)
                 with submitting:
                     latest = collector.latest
                     if not latest.get("online") or time.time() - latest["time"] > 15:
@@ -235,8 +293,22 @@ def server(collector, key, port=8787):
 
 
 if __name__ == "__main__":
-    admin = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "panel.key").read_text().strip()
-    collector = Collector(s.QUEUE / "history.sqlite")
-    with server(collector, admin) as httpd:
-        threading.Thread(target=collector.run, daemon=True).start()
+    directory = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    admin = (directory / "panel.key").read_text().strip()
+    try:
+        native, models = panel_models.load(panel_models.FILE)
+    except FileNotFoundError:
+        native, models = True, []
+    collector = Collector(s.QUEUE / "history.sqlite") if native else None
+    extra = []
+    machine = collector
+    for model in models:
+        observer = Observer(s.QUEUE, model, model.headers(directory, admin), machine)
+        extra.append(observer)
+        if machine is None:
+            machine = observer
+    with server(collector, admin, extra=extra) as httpd:
+        for source in [collector, *extra]:
+            if source is not None:
+                threading.Thread(target=source.run, daemon=True).start()
         httpd.serve_forever()
