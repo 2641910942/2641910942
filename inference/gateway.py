@@ -11,6 +11,7 @@ import time
 
 import access
 import employee_keys
+import employee_usage
 from admission import Admission, Rejected
 import settings
 from traffic import Traffic
@@ -58,13 +59,14 @@ def gate_options(mode, cfg):
 def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="127.0.0.1",
            worker_key=None, worker_limit=WORKER_LIMIT, queue_limit=settings.DEFAULT["queueLimit"],
            api_wait=settings.DEFAULT["apiWait"], worker_wait=settings.DEFAULT["workerWait"],
-           employee_db=employee_keys.DB):
+           employee_db=employee_keys.DB, usage_db=None):
     if not key:
         raise ValueError("Missing API key")
     if worker_key is not None and (not worker_key or worker_key == key):
         raise ValueError("Use a separate, nonempty worker key")
     gate = Admission(ports, limit, worker_limit, queue_limit, api_wait, worker_wait)
     traffic = Traffic(gate)
+    ledger = employee_usage.Ledger(usage_db) if usage_db is not None else None
     probe = ModelProbe(host="127.0.0.1", tp8_port=0, hf_ports=ports, cache_ttl_s=2)
     current = ContextVar("gateway_request")
 
@@ -103,12 +105,29 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
 
         def send_response(self, code, message=None):
             self.status_code = code
+            self.meter_headers = {}
             super().send_response(code, message)
             if code == 429 and getattr(self, "overloaded", False):
                 self.send_header("Retry-After", "2")
 
+        def send_header(self, name, value):
+            if getattr(self, "measure_employee", False):
+                self.meter_headers[name.lower()] = value
+            super().send_header(name,value)
+
+        def end_headers(self):
+            super().end_headers()
+            if getattr(self,"measure_employee",False) and 200<=self.status_code<300:
+                info=self.meter_headers
+                self.employee_meter=employee_usage.Meter(
+                    sse="text/event-stream" in info.get("content-type","").lower(),
+                    chunked=info.get("transfer-encoding","").lower()=="chunked",
+                    supported=info.get("content-encoding","identity").lower()=="identity")
+                self.wfile=employee_usage.Writer(self.wfile,self.employee_meter)
+
         def _check_auth(self):
             # Called again by the upstream handler. Re-evaluate each keep-alive request.
+            self.employee = None
             auth = self.headers.get("Authorization", "")
             supplied = (auth[7:] if auth.lower().startswith("bearer ")
                         else self.headers.get("x-api-key", "")).strip()
@@ -121,7 +140,8 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
                 return self.client_address[0] == "127.0.0.1"
             if super()._check_auth():
                 return True
-            return employee_keys.accepts(supplied, employee_db)
+            self.employee = employee_keys.identify(supplied, employee_db) if employee_db is not None else None
+            return self.employee is not None
 
         def _handle(self):
             self.connection.settimeout(65)
@@ -143,10 +163,31 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
             start = time.monotonic()
             ip = self.client_address[0]
             self.status_code = 0
+            employee = self.employee
+            self.measure_employee = bool(employee and ledger)
+            self.employee_meter = None
+            original_writer=self.wfile
+            stamp=None
+            if self.measure_employee:
+                try:
+                    stamp=ledger.start(employee)
+                except Exception:
+                    self.measure_employee=False
+                    # Do not silently permit unmetered employee requests if the ledger is unavailable.
+                    return self._send_json(503, {"error": "employee usage ledger unavailable"},keep_alive=False)
             traffic.change(ip, "start", self.worker)
             try:
                 return self._admit(size)
             finally:
+                self.wfile=original_writer
+                self.measure_employee=False
+                if stamp is not None:
+                    complete,usage=self.employee_meter.finish() if self.employee_meter else (False,None)
+                    try:
+                        ledger.finish(employee,stamp,complete and 200<=self.status_code<300,usage)
+                    except Exception:
+                        # The durable start remains visible as unmetered; never fabricate counts.
+                        print("Employee usage write failed",flush=True)
                 traffic.change(ip, "end", self.worker, self.status_code, time.monotonic() - start)
 
         def _admit(self, size):
@@ -161,7 +202,15 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
                     try:
                         # The upstream handler parses once and passes the original bytes
                         # through unchanged, including tools, message history and SSE flags.
-                        return super()._handle()
+                        restored = employee_usage.request_usage(self,size) if self.measure_employee else None
+                        if self.measure_employee and restored is None:
+                            return self._send_json(400, {"error":"incomplete request body"},keep_alive=False)
+                        try:
+                            return super()._handle()
+                        finally:
+                            if restored is not None:
+                                self.rfile, oldlen=restored
+                                self.headers.replace_header("Content-Length",oldlen)
                     finally:
                         current.reset(token)
             except Rejected as exc:
@@ -209,7 +258,11 @@ if __name__ == "__main__":
     mode = sys.argv[1]
     binding, key, cfg = access.load(), read_key(), settings.load()
     host, port = access.check_local(binding["base"])
-    with server(PORTS[mode], key, listen=port, host=host, worker_key=workers, **gate_options(mode, cfg)) as api:
+    # Optional SSO installs the protected ledger directory even without running the panel.
+    usage_db=employee_usage.DB if employee_usage.DB.parent.exists() else None
+    with server(PORTS[mode], key, listen=port, host=host, worker_key=workers,
+                employee_db=employee_keys.DB if usage_db is not None else None,
+                usage_db=usage_db, **gate_options(mode, cfg)) as api:
         api.traffic.access = access.identity(binding, key)
         api.traffic.jobs = cfg["jobs"]
         stop = threading.Event()

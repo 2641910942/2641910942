@@ -6,6 +6,7 @@ from html import escape
 from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import pwd
 import secrets
 import re
 import threading
@@ -14,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import dingtalk_sso as ding
 import employee_keys as keys
+import employee_control as control
 
 SESSION = "__Secure-hf_employee"
 STATE = "__Secure-hf_oauth"
@@ -305,12 +307,18 @@ def main():
     else:
         client=ding.DingTalk(cfg)
         stop=threading.Event()
-        threading.Thread(target=refresh_loop,args=(store,client,stop),daemon=True).start()
-        with server(cfg,store,client) as app:
+        sync=control.Sync(store,client)
+        with control.server(store,sync,control.SOCKET,pwd.getpwnam("hf-panel").pw_uid) as admin, server(cfg,store,client) as app:
+            threading.Thread(target=refresh_loop,args=(store,client,stop),daemon=True).start()
+            threading.Thread(target=sync.loop,args=(stop,),daemon=True).start()
+            threading.Thread(target=admin.serve_forever,daemon=True).start()
             try:
                 app.serve_forever()
             finally:
                 stop.set()
+                sync.trigger()
+                admin.shutdown()
+                control.SOCKET.unlink(missing_ok=True)
 
 
 if __name__=="__main__":

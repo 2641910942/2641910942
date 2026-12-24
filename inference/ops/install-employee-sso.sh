@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $EUID == 0 && $PWD == /srv/hf/app/inference ]] || { echo 'Install under /srv/hf/app/inference as root'; exit 1; }
 getent group hf-api >/dev/null
+id hf-panel >/dev/null || { echo 'Install the private panel first'; exit 1; }
 if ! id hf-sso >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin hf-sso
 fi
@@ -14,6 +15,8 @@ fi
 umask 027
 install -d -o root -g hf-sso -m 0750 /srv/hf/employee-sso
 install -d -o hf-sso -g hf-api -m 2750 /srv/hf/employee-keys
+install -d -o hf-sso -g hf-panel -m 2750 /srv/hf/employee-control
+install -d -o hf-api -g hf-panel -m 2750 /srv/hf/telemetry
 cfg=/srv/hf/employee-sso/config.json
 if [[ ! -e $cfg ]]; then
     install -o root -g hf-sso -m 0640 employee-sso.example.json "$cfg"

@@ -69,7 +69,7 @@ class ProviderContract(unittest.TestCase):
         q=parse_qs(urlsplit(client.login_url("state-test")).query)
         self.assertEqual(q["redirect_uri"],[CFG["portal_url"]+"callback"])
         self.assertEqual(q["state"],["state-test"])
-        self.assertEqual(client.oauth("code-test"),ALICE)
+        self.assertEqual(client.oauth("code-test"),dict(ALICE,dept_ids=[10]))
         self.assertEqual(history[0][1],{"clientId":"app-test","clientSecret":CFG["client_secret"],
                                        "code":"code-test","grantType":"authorization_code"})
         self.assertEqual(history[1][2],{"x-acs-dingtalk-access-token":"user-token"})
@@ -78,7 +78,7 @@ class ProviderContract(unittest.TestCase):
         self.assertEqual(history[3][1],{"unionid":"u-alice"})
         self.assertEqual(history[4][1],{"userid":"alice"})
         client.member("alice","u-alice")
-        self.assertEqual(client.workbench("micro-app-code"),ALICE)
+        self.assertEqual(client.workbench("micro-app-code"),dict(ALICE,dept_ids=[10]))
         self.assertEqual(sum("/gettoken?" in item[0] for item in history),1)
         for result in ({"active":False,"dept_id_list":[10]},
                        {"active":True,"dept_id_list":[20]},

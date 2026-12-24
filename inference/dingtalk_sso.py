@@ -115,7 +115,7 @@ class DingTalk:
             if result.get("errcode") in (60121, 60111):
                 raise LoginDenied("Not in the authorized organization")
             raise DirectoryUnavailable("DingTalk directory verification failed")
-        if not isinstance(result.get("result"), dict):
+        if not isinstance(result.get("result"), (dict,list)):
             raise DirectoryUnavailable("Directory response missing result")
         return result["result"]
 
@@ -123,6 +123,8 @@ class DingTalk:
         if not isinstance(userid, str) or not userid or len(userid) > 256:
             raise LoginDenied("Missing employee identity")
         result = self.org("/topapi/v2/user/get", {"userid": userid})
+        if not isinstance(result,dict):
+            raise DirectoryUnavailable("Unexpected employee response")
         depts = result.get("dept_id_list")
         allowed = set(self.cfg["allowed_department_ids"])
         if (result.get("userid") != userid or result.get("active") is not True
@@ -134,7 +136,7 @@ class DingTalk:
         if not isinstance(found, str) or not found or (unionid is not None and found != unionid):
             raise LoginDenied("Employee identity mismatch")
         name = result.get("name")
-        return {"userid": userid, "unionid": found, "name": str(name or userid)[:120]}
+        return {"userid": userid, "unionid": found, "name": str(name or userid)[:120],"dept_ids":depts}
 
     def oauth(self, code):
         result = self.request(API + "/v1.0/oauth2/userAccessToken",
@@ -151,9 +153,62 @@ class DingTalk:
         if not isinstance(unionid, str) or not unionid or len(unionid)>256:
             raise LoginDenied("Missing employee identity")
         user = self.org("/topapi/user/getbyunionid", {"unionid": unionid})
+        if not isinstance(user,dict):
+            raise DirectoryUnavailable("Unexpected union mapping")
         return self.member(user.get("userid"), unionid)
 
     def workbench(self, code):
         # Internal micro-app auth code is bound to this enterprise application.
         result = self.org("/topapi/v2/user/getuserinfo", {"code": code})
+        if not isinstance(result,dict):
+            raise DirectoryUnavailable("Unexpected workbench identity")
         return self.member(result.get("userid"), result.get("unionid") or None)
+
+    def directory(self):
+        # Enumerate the app-visible organization recursively, with complete pagination.
+        departments={1:{"id":1,"parent":None,"name":"全公司"}}
+        members={}
+        pending=[1]
+        while pending:
+            dept=pending.pop(0)
+            children=self.org("/topapi/v2/department/listsub",{"dept_id":dept})
+            if not isinstance(children,list):
+                raise DirectoryUnavailable("Unexpected department list")
+            for row in children:
+                if not isinstance(row,dict):
+                    raise DirectoryUnavailable("Invalid department")
+                did=row.get("dept_id")
+                if type(did) is not int or did<=0 or did in departments or len(departments)>=10000:
+                    raise DirectoryUnavailable("Invalid or excessive department tree")
+                departments[did]={"id":did,"parent":dept,"name":str(row.get("name") or did)[:120]}
+                pending.append(did)
+            cursor=0
+            seen=set()
+            while True:
+                if cursor in seen or len(seen)>=2000:
+                    raise DirectoryUnavailable("Invalid directory pagination")
+                seen.add(cursor)
+                resp=self.org("/topapi/v2/user/list",{"dept_id":dept,"cursor":cursor,"size":100})
+                if not isinstance(resp,dict) or not isinstance(resp.get("list"),list) or type(resp.get("has_more")) is not bool:
+                    raise DirectoryUnavailable("Invalid employee page")
+                for row in resp["list"]:
+                    if not isinstance(row,dict):
+                        raise DirectoryUnavailable("Invalid employee row")
+                    uid,union=row.get("userid"),row.get("unionid")
+                    if not isinstance(uid,str) or not uid or len(uid)>256 or not isinstance(union,str) or not union or len(union)>256:
+                        raise DirectoryUnavailable("Missing employee identifiers")
+                    if uid not in members and len(members)>=100000:
+                        raise DirectoryUnavailable("Excessive organization size")
+                    m=members.setdefault(uid,{"userid":uid,"unionid":union,
+                        "name":str(row.get("name") or uid)[:120],"active":row.get("active") if type(row.get("active")) is bool else None,
+                        "dept_ids":[]})
+                    if m["unionid"]!=union:
+                        raise DirectoryUnavailable("Inconsistent employee identity")
+                    if dept not in m["dept_ids"]:
+                        m["dept_ids"].append(dept)
+                if not resp["has_more"]:
+                    break
+                cursor=resp.get("next_cursor")
+                if type(cursor) is not int or cursor<0:
+                    raise DirectoryUnavailable("Invalid directory cursor")
+        return list(departments.values()),list(members.values())

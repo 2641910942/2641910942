@@ -92,8 +92,25 @@ def demo(page):
         assert "https://llm.example.com/v1/chat/completions" in page.inner_text("#snippet")
         page.click("#testAccess")
         assert "模拟测试" in page.inner_text("#lastCheck")
+        page.click('nav [data-nav="employees"]')
+        expect(page.locator("#empRows")).to_contain_text("张示例")
+        page.select_option("#empDept","10")
+        expect(page.locator("#empRows tbody tr")).to_have_count(2)
+        page.fill("#empSearch","张")
+        expect(page.locator("#empRows tbody tr")).to_have_count(1)
+        page.click('[data-emp-action="disable"][data-emp-id="demo-001"]')
+        expect(page.locator("#summary")).to_contain_text("旧 Key 立即失效")
+        page.click("#apply")
+        expect(page.locator("#empRows")).to_contain_text("已禁用")
+        page.click('[data-emp-action="enable"][data-emp-id="demo-001"]')
+        page.click("#apply")
+        expect(page.locator("#empRows")).to_contain_text("未签发")
+        page.fill("#empSearch","")
+        page.select_option("#empDept","")
+        page.click("#syncEmployees")
+        expect(page.locator("#empNotice")).to_contain_text("模拟同步")
         page.set_viewport_size({"width": 390, "height": 844})
-        for tab in ("overview", "trend", "users", "gpu", "settings", "access"):
+        for tab in ("overview", "trend", "users", "gpu", "settings", "access","employees"):
             page.click(f'nav [data-nav="{tab}"]')
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), tab
 
@@ -207,6 +224,43 @@ def gateway_ui(page):
         flow.doCleanups()
 
 
+def employee_ui(page,tmp):
+    import employee_keys as keys
+    import employee_usage as usage
+    import employee_control as control
+    from test_employee_sso import ALICE,BOB,CFG
+    token=secrets.token_hex(32)
+    keydb=tmp/"employee-keys.db"; udb=tmp/"usage.db"
+    store=keys.Store(keydb,CFG["corp_id"])
+    store.sync_directory([{"id":1,"name":"全公司","parent":None},{"id":10,"name":"研发","parent":1}],
+        [dict(ALICE,dept_ids=[10],active=True),dict(BOB,dept_ids=[10],active=True)])
+    store.verify_member(ALICE,enroll=True); a=store.issue("alice")
+    ledger=usage.Ledger(udb); stamp=ledger.start("alice"); ledger.finish("alice",stamp,True,(123,45,0))
+    sync=control.Sync(store,None)
+    with patch.multiple(s,JOB=tmp/"emp-request.json",ACTIVE=tmp/"emp-config.json",RESULT=tmp/"emp-result.json",
+                        LIVE=tmp/"emp-live.json",DRAIN=tmp/"emp-drain.json"):
+        collector=panel.Collector(tmp/"emp-panel.db")
+        with patch.object(panel,"host",return_value=dict(total=1536,workers=0,free=240)), patch.object(panel,"gpus",return_value=[]):
+            collector.sample()
+        with live(panel.server(collector,token,0,employee_call=lambda req:control.dispatch(store,sync,req),usage_path=udb)) as url:
+            page.goto(url)
+            page.fill("#password",token); page.click("#signin button")
+            page.click('nav [data-nav="employees"]')
+            expect(page.locator("#empRows")).to_contain_text("员工甲")
+            expect(page.locator("#empRows")).to_contain_text("员工乙")
+            expect(page.locator("#empRows")).to_contain_text("123")
+            assert a not in page.content()
+            page.click('[data-emp-action="disable"][data-emp-id="alice"]'); page.click("#apply")
+            expect(page.locator("#empRows")).to_contain_text("已禁用")
+            assert not keys.accepts(a,keydb)
+            page.click('[data-emp-action="enable"][data-emp-id="alice"]'); page.click("#apply")
+            expect(page.locator("#empRows")).to_contain_text("未签发")
+            assert not keys.accepts(a,keydb)
+            page.click("#syncEmployees")
+            expect(page.locator("#empStatus")).to_contain_text("同步中")
+            page.set_viewport_size({"width":390,"height":844})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
 if __name__ == "__main__":
     with sync_playwright() as pl, tempfile.TemporaryDirectory() as directory:
         browser = pl.chromium.launch(executable_path=shutil.which("chromium"), headless=True)
@@ -217,6 +271,7 @@ if __name__ == "__main__":
         demo(page)
         admin(page, Path(directory))
         gateway_ui(page)
+        employee_ui(page,Path(directory))
         browser.close()
         assert not errors, errors
         print("Desktop, mobile, demo, login and configuration OK")

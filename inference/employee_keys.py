@@ -1,5 +1,6 @@
 """Employee inference credentials; portal writes, gateway reads only."""
 import hashlib
+import json
 from pathlib import Path
 import re
 import secrets
@@ -31,20 +32,24 @@ def connect(path, readonly=False):
         db.close()
 
 
-def accepts(token, path=DB, *, now=None):
+def identify(token, path=DB, *, now=None):
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
-        return False
+        return None
     now = time.time() if now is None else now
     try:
         with connect(path, True) as db:
             row = db.execute(
-                "SELECT 1 FROM employees WHERE key_hash=? AND blocked=0 "
+                "SELECT userid FROM employees WHERE key_hash=? AND blocked=0 "
                 "AND membership_until>? AND key_expires>?",
                 (digest(token), now, now)).fetchone()
-            return row is not None
+            return row["userid"] if row else None
     except (OSError, sqlite3.Error):
         # Optional feature: missing, busy, or damaged directory denies employee keys.
-        return False
+        return None
+
+
+def accepts(token, path=DB, *, now=None):
+    return identify(token,path,now=now) is not None
 
 
 class Store:
@@ -62,6 +67,14 @@ class Store:
                     key_created REAL, key_expires REAL);
             """)
             db.execute("BEGIN IMMEDIATE")
+            columns={r["name"] for r in db.execute("PRAGMA table_info(employees)")}
+            for name,decl in (("dept_ids","TEXT NOT NULL DEFAULT '[]'"),("directory_active","INTEGER"),
+                              ("directory_seen","REAL NOT NULL DEFAULT 0"),("last_login","REAL NOT NULL DEFAULT 0")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE employees ADD COLUMN {name} {decl}")
+            db.execute("CREATE TABLE IF NOT EXISTS departments(id INTEGER PRIMARY KEY, parent INTEGER, name TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS directory_sync(id INTEGER PRIMARY KEY CHECK(id=1), last_success REAL NOT NULL DEFAULT 0, last_attempt REAL NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '')")
+            db.execute("INSERT OR IGNORE INTO directory_sync(id) VALUES(1)")
             existing = db.execute("SELECT corp FROM metadata").fetchall()
             if not existing:
                 db.execute("INSERT INTO metadata VALUES(?)", (corp,))
@@ -78,13 +91,17 @@ class Store:
             if row is None:
                 if not enroll:
                     return False
-                db.execute("INSERT INTO employees(userid,unionid,name,membership_until) VALUES(?,?,?,?)",
-                           (member["userid"], member["unionid"], member["name"], now + MEMBERSHIP_TTL))
+                db.execute("INSERT INTO employees(userid,unionid,name,membership_until,dept_ids,last_login) VALUES(?,?,?,?,?,?)",
+                           (member["userid"], member["unionid"], member["name"], now + MEMBERSHIP_TTL,
+                            json.dumps(member.get("dept_ids",[])),now))
                 return True
             if row["unionid"] != member["unionid"] or row["blocked"]:
                 return False
-            db.execute("UPDATE employees SET name=?,membership_until=? WHERE userid=?",
-                       (member["name"], now+MEMBERSHIP_TTL, member["userid"]))
+            db.execute("UPDATE employees SET name=?,membership_until=?,dept_ids=coalesce(?,dept_ids),"
+                       "last_login=CASE WHEN ? THEN ? ELSE last_login END WHERE userid=?",
+                       (member["name"], now+MEMBERSHIP_TTL,
+                        json.dumps(member["dept_ids"]) if "dept_ids" in member else None,
+                        enroll,now,member["userid"]))
             return True
 
     def get(self, userid):
@@ -95,12 +112,17 @@ class Store:
 
     def members(self):
         with connect(self.path, True) as db:
-            return [dict(r) for r in db.execute("SELECT userid,unionid FROM employees WHERE blocked=0")]
+            return [dict(r) for r in db.execute("SELECT userid,unionid FROM employees WHERE blocked=0 AND "
+                        "(key_hash IS NOT NULL OR last_login>?)",(time.time()-8*3600,))]
 
     def list(self):
         with connect(self.path, True) as db:
-            return [dict(r) for r in db.execute(
-                "SELECT userid,name,blocked,membership_until,key_suffix,key_created,key_expires FROM employees ORDER BY userid")]
+            rows=[dict(r) for r in db.execute(
+                "SELECT userid,name,blocked,membership_until,key_suffix,key_created,key_expires,dept_ids,"
+                "directory_active,directory_seen,last_login FROM employees ORDER BY userid")]
+            for row in rows:
+                row["dept_ids"]=json.loads(row["dept_ids"])
+            return rows
 
     def issue(self, userid, *, now=None):
         now = time.time() if now is None else now
@@ -123,7 +145,7 @@ class Store:
 
     def enable(self, userid):
         with connect(self.path) as db:
-            return db.execute("UPDATE employees SET blocked=0,membership_until=0 WHERE userid=?",
+            return db.execute("UPDATE employees SET blocked=0,membership_until=0 WHERE userid=? AND blocked=1",
                               (userid,)).rowcount == 1
 
     def invalidate_membership(self, userid):
@@ -131,3 +153,35 @@ class Store:
         with connect(self.path) as db:
             db.execute("UPDATE employees SET key_hash=NULL,key_suffix=NULL,key_created=NULL,key_expires=NULL,"
                        "membership_until=0 WHERE userid=?", (userid,))
+
+    def directory(self):
+        with connect(self.path,True) as db:
+            return {"departments":[dict(r) for r in db.execute("SELECT * FROM departments ORDER BY id")],
+                    "sync":dict(db.execute("SELECT last_success,last_attempt,error FROM directory_sync WHERE id=1").fetchone())}
+
+    def sync_error(self):
+        with connect(self.path) as db:
+            db.execute("UPDATE directory_sync SET last_attempt=?,error=? WHERE id=1",
+                       (time.time(),"钉钉组织同步失败，保留上次完整名单"))
+
+    def sync_directory(self, departments, members):
+        # Full snapshot only; no deletion or automatic granting of inference credentials.
+        now=time.time()
+        with connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM departments")
+            db.executemany("INSERT INTO departments(id,parent,name) VALUES(?,?,?)",
+                           [(d["id"],d["parent"],d["name"]) for d in departments])
+            for member in members:
+                existing=db.execute("SELECT unionid FROM employees WHERE userid=?",(member["userid"],)).fetchone()
+                if existing and existing["unionid"]!=member["unionid"]:
+                    raise ValueError("Directory identity conflict")
+                db.execute("""INSERT INTO employees(userid,unionid,name,dept_ids,directory_active,directory_seen)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(userid) DO UPDATE SET name=excluded.name,
+                    dept_ids=excluded.dept_ids,directory_active=excluded.directory_active,directory_seen=excluded.directory_seen""",
+                    (member["userid"],member["unionid"],member["name"],json.dumps(member["dept_ids"]),
+                     member["active"],now))
+                if member["active"] is False:
+                    db.execute("UPDATE employees SET key_hash=NULL,key_suffix=NULL,key_created=NULL,key_expires=NULL,"
+                               "membership_until=0 WHERE userid=?",(member["userid"],))
+            db.execute("UPDATE directory_sync SET last_success=?,last_attempt=?,error='' WHERE id=1",(now,now))

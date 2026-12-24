@@ -14,6 +14,8 @@ import time
 from urllib.parse import urlsplit
 
 import access
+import employee_control
+import employee_usage
 from engine_metrics import metrics
 import settings as s
 from settings import GIB, PORTS, host
@@ -129,7 +131,7 @@ class Collector:
                     pending=age is not None, pendingAge=age, stale=now - self.latest.get("time", 0) > 15)
 
 
-def server(collector, key, port=8787):
+def server(collector, key, port=8787, *, employee_call=employee_control.call, usage_path=employee_usage.DB):
     if not re.fullmatch("[0-9a-f]{64}", key):
         raise ValueError("A separate management key is required")
     submitting = threading.Lock()
@@ -154,6 +156,24 @@ def server(collector, key, port=8787):
         access.check_binding(before, cfg, req.get("allowLan"))
         return dict(action="access", before=before, access=cfg,
                     allowLan=req.get("allowLan") is True, channel=access.handoff(secret) if secret else "")
+
+    def employee_view():
+        try:
+            result=employee_call({"action":"list"})
+        except (OSError,ValueError,sqlite3.Error):
+            return {"available":False,"usageAvailable":False,"employees":[],"departments":[],"sync":{},
+                    "syncing":False,"message":"员工 SSO 服务未安装、未启用或暂时不可用"}
+        try:
+            usage=employee_usage.totals(usage_path)
+            available=True
+        except (OSError,ValueError,sqlite3.Error):
+            usage={};available=False
+        empty={c:0 for c in ("requests","completed","failed","metered","input","output","cached")}
+        for member in result["employees"]:
+            data=usage.get(member["userid"],{})
+            member["usage"] = {period:(data.get(period) or dict(empty,last=None)) if available else None
+                               for period in ("today","total")}
+        return dict(result,available=True,usageAvailable=available)
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 15
@@ -185,6 +205,8 @@ def server(collector, key, port=8787):
                 return self.reply(page, html=True)
             if not self.authorized():
                 return self.reply({"error": "需要独立管理密钥"}, 401)
+            if url.path == "/api/employees":
+                return self.reply(employee_view())
             if url.path != "/api/state":
                 return self.reply({}, 404)
             self.reply(collector.view({"span=3600": 3600, "span=86400": 86400}.get(url.query, 300)))
@@ -192,7 +214,7 @@ def server(collector, key, port=8787):
         def do_POST(self):
             if not self.authorized():
                 return self.reply({}, 401)
-            if self.path not in ("/api/apply", "/api/access") or self.headers.get("Content-Type") != "application/json":
+            if self.path not in ("/api/apply", "/api/access", "/api/employees") or self.headers.get("Content-Type") != "application/json":
                 return self.reply({}, 400)
             try:
                 lengths = self.headers.get_all("Content-Length", [])
@@ -202,6 +224,20 @@ def server(collector, key, port=8787):
                 if not 1 <= length <= 4096:
                     raise ValueError("无效请求")
                 req = json.loads(self.rfile.read(length))
+                if self.path == "/api/employees":
+                    # This control path is independent of the GPU and cannot perform shell/systemd actions.
+                    try:
+                        if not isinstance(req,dict) or (req.get("action")=="sync" and set(req)!={"action"}) or (
+                            req.get("action")!="sync" and (set(req)!={"action","userid"} or
+                            req.get("action") not in ("disable","enable","revoke") or
+                            not isinstance(req.get("userid"),str) or not 0<len(req["userid"])<=256)):
+                            raise ValueError("无效员工操作")
+                        result=employee_call(req)
+                        return self.reply(result,202 if result.get("queued") else 200)
+                    except OSError:
+                        return self.reply({"error":"员工 SSO 服务暂不可用"},503)
+                    except ValueError:
+                        return self.reply({"error":"员工操作未执行，请刷新后重试"},400)
                 with submitting:
                     latest = collector.latest
                     if not latest.get("online") or time.time() - latest["time"] > 15:

@@ -209,6 +209,19 @@ dialog p{margin:18px 0;line-height:1.8;color:#3b4e63;white-space:pre-line}
   .side nav button{width:auto}
   .access .keyrow{padding:10px}
 }
+
+.emp-controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:16px 0}
+.emp-controls input{min-width:160px;flex:1;max-width:320px}
+.emp-controls select{max-width:250px}
+.emp-table td:nth-child(2),.emp-table th:nth-child(2){text-align:left}
+.emp-table td:nth-child(1){min-width:112px}
+.emp-table td small{display:block;color:var(--muted);font-size:11px}
+.emp-table button{padding:5px 8px;font-size:12px;margin-left:4px}
+.emp-table .danger{color:#b82d43;background:#fff3f3;border-color:#f0d2d7}
+.emp-detail{margin-top:12px}
+.emp-table .badge{display:inline-block}
+.emp-table .muted{color:var(--muted)}
+@media(max-width:580px){.emp-controls select,.emp-controls input{width:100%;max-width:100%}}
 </style></head>
 <body>
 <div id="login" hidden class="card">
@@ -269,6 +282,7 @@ const $ = (id) => document.getElementById(id),
 const demo = document.documentElement.dataset.mode === "demo";
 const model = "DeepSeek-V4.1-Flash-1214";
 const paths = {
+  employees: "M3 20v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2M10 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M20 7v6M17 10h6",
   access: "M14 14a6 6 0 1 0-4-4L3 17v4h4v-3h3v-2zM17 7h.01",
   copy: "M8 8h12v13H8zM4 16H3V3h12v1",
   overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
@@ -305,6 +319,7 @@ const tabs = {
   gpu: "GPU 监控",
   settings: "模型参数",
   access: "API 接入",
+  employees: "员工管理",
 };
 const [mint, blue, violet, gold] = ["mint", "blue", "violet", "gold"].map((name) =>
   getComputedStyle(document.documentElement)
@@ -478,7 +493,7 @@ function simulated() {
 // Navigation, authentication and refresh
 function init() {
   Object.keys(tabs).forEach((k) =>
-    $(k == "settings" || k == "access" ? "manage" : "nav").insertAdjacentHTML(
+    $(k == "settings" || k == "access" || k == "employees" ? "manage" : "nav").insertAdjacentHTML(
       "beforeend",
       '<button data-nav="' +
         k +
@@ -509,7 +524,7 @@ function init() {
     load(true);
   };
   $("cancel").onclick = () => $("confirm").close();
-  $("apply").onclick = () => (page === "access" ? sendAccess("access") : submit());
+  $("apply").onclick = () => (page === "employees" ? applyEmployee() : page === "access" ? sendAccess("access") : submit());
   document.addEventListener("click", (e) => {
     const b = e.target.closest("button");
     if (!b) return;
@@ -537,6 +552,8 @@ function init() {
 function go(k) {
   page = k;
   filter = "";
+  $("confirm").querySelector("h2").textContent="确认应用参数";
+  if (k !== "employees") employeeTarget=null;
   window.scrollTo(0, 0);
   if (k == "settings") {
     base = clone(state.config);
@@ -544,6 +561,7 @@ function go(k) {
     mode = origin = state.mode || "tp8";
   }
   render(true);
+  if(k==="employees") loadEmployees();
 }
 
 function alertText(msg, kind = "") {
@@ -560,6 +578,7 @@ async function request(path, options = {}) {
   });
   if (r.status === 401) {
     key = "";
+    employeeData=null;
     $("content").replaceChildren();
     page = "overview";
     $("login").hidden = false;
@@ -580,6 +599,7 @@ async function load(force = false) {
     $("login").hidden = true;
     $("app").hidden = false;
     render(false);
+    if(page==="employees") await loadEmployees();
   } catch (e) {
     $("authErr").textContent = e.message;
     alertText("数据未更新 · " + e.message);
@@ -654,6 +674,7 @@ function render(first) {
   else if (j.status === "failed") alertText(j.message, "failed");
   else if (d.stale || !d.online) alertText("等待网关或引擎指标，缺失数据用 — 显示。");
   else alertText(j.time > d.time - 45 ? j.message : "", j.status);
+  if (page === "employees") { if(first||!$("employeePage"))renderEmployees(); else paintEmployees(); return; }
   if (page === "access") {
     if (first || !$("accessPage") || (!d.pending && d.access && (!initialAccess || awaitingAccess))) {
       awaitingAccess = false;
@@ -1440,6 +1461,102 @@ async function sendAccess(action) {
   }
 }
 
+
+// Employee usage is a separate authenticated endpoint; only the employee page polls it.
+let employeeData=null, employeeLoading=false, employeeTarget=null, employeeNotice="",employeeFilter="",deptFilter="",employeePage=0;
+const empNow=()=>Math.floor(Date.now()/1000);
+const demoUsage=(requests,input,output,metered=requests)=>({requests,input,output,metered,completed:requests,failed:0,cached:0,last:empNow()-47});
+let demoEmployees=[
+ {userid:"demo-001",name:"张示例",dept_ids:[10],blocked:0,membership_until:empNow()+900,key_suffix:"3c87ae",key_expires:empNow()+99999,last_login:empNow()-400,directory_active:1,directory_seen:empNow(),usage:{today:demoUsage(68,650000,95000,66),total:demoUsage(611,6400000,866000,608)}},
+ {userid:"demo-002",name:"李示例",dept_ids:[20],blocked:0,membership_until:empNow()+900,key_suffix:"f12c4a",key_expires:empNow()+99999,last_login:empNow()-120,directory_active:1,directory_seen:empNow(),usage:{today:demoUsage(24,170000,41000),total:demoUsage(322,1850000,374000)}},
+ {userid:"demo-003",name:"王示例",dept_ids:[20],blocked:1,membership_until:0,key_suffix:null,key_expires:null,last_login:empNow()-86400,directory_active:1,directory_seen:empNow(),usage:{today:demoUsage(0,0,0),total:demoUsage(15,53000,9000)}},
+ {userid:"demo-004",name:"赵示例",dept_ids:[10],blocked:0,membership_until:0,key_suffix:null,key_expires:null,last_login:0,directory_active:1,directory_seen:empNow(),usage:{today:demoUsage(0,0,0),total:demoUsage(0,0,0)}}
+];
+function simulatedEmployees(){return {available:true,usageAvailable:true,employees:demoEmployees,departments:[{id:1,parent:null,name:"全公司"},{id:10,parent:1,name:"技术部"},{id:20,parent:1,name:"运营部"}],sync:{last_success:empNow(),last_attempt:empNow(),error:""},syncing:false};}
+async function loadEmployees(){
+ if(employeeLoading||page!=="employees")return;
+ employeeLoading=true;
+ try{employeeData=demo?simulatedEmployees():await request("/api/employees");}
+ catch(e){employeeNotice=e.message;employeeData=null;}
+ finally{employeeLoading=false;if(page==="employees"&&$("employeePage"))paintEmployees();}
+}
+function renderEmployees(){
+ $("content").innerHTML='<section id="employeePage" class="card pad"><div class="wide"><h2>钉钉组织与员工用量</h2><button id="syncEmployees">'+icon("refresh")+'同步通讯录</button></div><p class="note">按员工身份计量，不记录对话正文与 API Key 明文。今日按北京时间统计，历史累计跨网关重启保留。</p><div class="emp-controls"><input id="empSearch" placeholder="搜索姓名或员工 ID" aria-label="搜索员工"><select id="empDept" aria-label="部门筛选"><option value="">全部部门</option></select></div><div id="empStatus" class="note"></div><div id="empRows" class="emp-table"></div><div id="empPages" class="emp-controls"></div><div id="empNotice" class="note emp-detail" role="status"></div></section>';
+ $("empSearch").value=employeeFilter;
+ $("empSearch").oninput=e=>{employeeFilter=e.target.value;employeePage=0;paintEmployees();};
+ $("empDept").onchange=e=>{deptFilter=e.target.value;employeePage=0;paintEmployees();};
+ $("syncEmployees").onclick=syncEmployees;
+ paintEmployees();
+}
+function employeeState(m){
+ if(m.blocked)return badge("已禁用","#bd2945");
+ if(m.key_suffix&&m.key_expires>empNow()&&m.membership_until>empNow())return badge("有效");
+ if(m.key_suffix)return badge("授权/密钥过期",gold);
+ return badge(m.last_login?"未签发":"未登录",blue);
+}
+function useCell(x,y,k){
+ let f=v=>!v?"—":(v.requests>0&&v.metered===0&&["input","output","cached"].includes(k)?"—":fmt(v[k]));
+ return f(x)+"<small>累计 "+f(y)+"</small>";
+}
+function paintEmployees(){
+ if(!$("employeePage"))return;
+ const d=employeeData;
+ $("empNotice").textContent=employeeNotice;
+ $("syncEmployees").disabled=!d?.available||d.syncing||employeeLoading;
+ if(!d?.available){$("empStatus").textContent=d?.message||"等待员工 SSO 数据…";$("empRows").replaceChildren();$("empPages").replaceChildren();return;}
+ const depts=new Map(d.departments.map(x=>[x.id,x]));
+ function depth(x){let n=0,seen=new Set();while(x&&x.parent!=null&&n<16&&!seen.has(x.id)){seen.add(x.id);x=depts.get(x.parent);n++;}return n;}
+ const select=$("empDept");
+ select.replaceChildren(new Option("全部部门",""));
+ for(const e of d.departments) select.add(new Option("　".repeat(depth(e))+e.name,String(e.id)));
+ if([...select.options].some(x=>x.value===deptFilter))select.value=deptFilter;else deptFilter="";
+ const containsDept=(ids,selected)=>ids.some(id=>{let x=depts.get(id),seen=new Set();while(x&&!seen.has(x.id)){if(String(x.id)===selected)return true;seen.add(x.id);x=depts.get(x.parent);}return String(id)===selected;});
+ const matches=d.employees.filter(m=>(!deptFilter||containsDept(m.dept_ids||[],deptFilter))&&(!employeeFilter||[m.name,m.userid].some(x=>String(x).toLowerCase().includes(employeeFilter.toLowerCase()))));
+ const total=d.employees.reduce((n,m)=>n+(m.usage?.today?.input||0)+(m.usage?.today?.output||0),0);
+ const synced=d.sync.last_success?new Date(d.sync.last_success*1000).toLocaleString("zh-CN"):"尚未完成首次同步";
+ $("empStatus").textContent="员工 "+d.employees.length+" 人 · 今日已计量 Token "+(d.usageAvailable?fmt(total):"—")+" · 通讯录："+(d.syncing?"同步中…":synced)+(d.sync.error?" · "+d.sync.error:"")+(!d.usageAvailable?" · 用量库暂不可用":"");
+ const size=100,pages=Math.max(1,Math.ceil(matches.length/size));
+ employeePage=Math.min(employeePage,pages-1);
+ const rows=matches.slice(employeePage*size,(employeePage+1)*size).map(m=>{
+ const t=m.usage?.today,a=m.usage?.total,last=a?.last;
+ const dept=(m.dept_ids||[]).map(id=>depts.get(id)?.name||String(id)).join("、")||"—";
+ const keySuffix=m.key_suffix?" ••••"+esc(m.key_suffix):"";
+ return "<tr><td><b>"+esc(m.name)+"</b><small>"+esc(m.userid)+"</small></td><td>"+esc(dept)+"</td><td>"+employeeState(m)+"<small>"+keySuffix+(m.directory_active===0?" 钉钉未激活":"")+(d.sync.last_success&&m.directory_seen<d.sync.last_success?" 本次未同步":"")+"</small></td><td>"+useCell(t,a,"requests")+"</td><td>"+useCell(t,a,"input")+"</td><td>"+useCell(t,a,"output")+"</td><td>"+(t?fmt(t.metered)+"/"+fmt(t.requests):"—")+"<small>累计 "+(a?fmt(a.metered)+"/"+fmt(a.requests):"—")+"</small></td><td>"+(last?esc(new Date(last*1000).toLocaleString("zh-CN")):"—")+"</td><td><button data-emp-action='"+(m.blocked?"enable":"disable")+"' data-emp-id='"+esc(m.userid)+"' class='"+(m.blocked?"":"danger")+"'>"+(m.blocked?"启用":"禁用")+"</button>"+(m.key_suffix?"<button data-emp-action='revoke' data-emp-id='"+esc(m.userid)+"'>撤销 Key</button>":"")+"</td></tr>";
+ });
+ $("empRows").innerHTML=table(["员工","部门","密钥状态","今日请求","今日输入 Token","今日输出 Token","计量覆盖","最近使用","操作"],rows.length?rows:["<tr><td colspan='9' class='muted'>没有匹配的员工</td></tr>"]);
+ $("empPages").innerHTML='<button id="empPrev">上一页</button><small>'+String(employeePage+1)+' / '+pages+' 页 · '+matches.length+' 名员工</small><button id="empNext">下一页</button>';
+ $("empPrev").disabled=employeePage===0;$("empNext").disabled=employeePage>=pages-1;
+ $("empPrev").onclick=()=>{employeePage--;paintEmployees();};$("empNext").onclick=()=>{employeePage++;paintEmployees();};
+ q("[data-emp-action]").forEach(b=>b.onclick=()=>reviewEmployee(b.dataset.empAction,b.dataset.empId));
+}
+function reviewEmployee(action,uid){
+ const m=employeeData?.employees.find(x=>x.userid===uid);if(!m)return;
+ employeeTarget={action,userid:uid};
+ $("confirm").querySelector("h2").textContent="确认员工操作";
+ $("summary").textContent=(action==="disable"?"禁用":action==="enable"?"启用":"撤销 Key：")+m.name+"（"+m.userid+"）\n"+(action==="disable"?"旧 Key 立即失效，禁止重新签发。":action==="enable"?"恢复签发权限，旧 Key 不恢复，员工需重新登录。":"当前 Key 立即失效，员工可重新签发。");
+ $("confirm").showModal();
+}
+async function applyEmployee(){
+ if(!employeeTarget)return;
+ const target=employeeTarget;employeeTarget=null;$("confirm").close();
+ try{
+  if(demo){const m=demoEmployees.find(x=>x.userid===target.userid);if(target.action==="disable")m.blocked=1;if(target.action==="enable")m.blocked=0;m.key_suffix=null;m.key_expires=null;m.membership_until=0;}
+  else {
+   const result=await request("/api/employees",{method:"POST",body:JSON.stringify(target)});
+   const m=employeeData?.employees.find(x=>x.userid===target.userid);
+   if(m&&result.employee)Object.assign(m,result.employee);
+  }
+  employeeNotice=(demo?"模拟操作":"操作已生效");
+ }catch(e){employeeNotice=e.message;}
+ if(page==="employees")paintEmployees();
+ await loadEmployees();
+}
+async function syncEmployees(){
+ try{if(!demo){await request("/api/employees",{method:"POST",body:JSON.stringify({action:"sync"})});if(employeeData)employeeData.syncing=true;}employeeNotice=demo?"模拟同步完成":"已提交同步，等待完整通讯录结果";}
+ catch(e){employeeNotice=e.message;}
+ if(page==="employees")paintEmployees();
+ await loadEmployees();
+}
 init();
 </script>
 </body>
