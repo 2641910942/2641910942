@@ -1,0 +1,8 @@
+{
+  "corp_id": "REPLACE_CORP_ID",
+  "client_id": "REPLACE_APP_KEY",
+  "client_secret": "REPLACE_APP_SECRET",
+  "portal_url": "https://llm.example.com/employee/",
+  "api_base_url": "https://llm.example.com/v1",
+  "allowed_department_ids": []
+}

@@ -10,6 +10,7 @@ import threading
 import time
 
 import access
+import employee_keys
 from admission import Admission, Rejected
 import settings
 from traffic import Traffic
@@ -56,7 +57,8 @@ def gate_options(mode, cfg):
 
 def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="127.0.0.1",
            worker_key=None, worker_limit=WORKER_LIMIT, queue_limit=settings.DEFAULT["queueLimit"],
-           api_wait=settings.DEFAULT["apiWait"], worker_wait=settings.DEFAULT["workerWait"]):
+           api_wait=settings.DEFAULT["apiWait"], worker_wait=settings.DEFAULT["workerWait"],
+           employee_db=employee_keys.DB):
     if not key:
         raise ValueError("Missing API key")
     if worker_key is not None and (not worker_key or worker_key == key):
@@ -117,7 +119,9 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
                 return self.worker
             if self.worker:
                 return self.client_address[0] == "127.0.0.1"
-            return super()._check_auth()
+            if super()._check_auth():
+                return True
+            return employee_keys.accepts(supplied, employee_db)
 
         def _handle(self):
             self.connection.settimeout(65)

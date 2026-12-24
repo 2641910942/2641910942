@@ -1,0 +1,25 @@
+[Unit]
+Description=DeepSeek employee DingTalk login portal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=hf-sso
+Group=hf-sso
+WorkingDirectory=/srv/hf/app/inference
+ExecStart=/usr/bin/python3 -Bu employee_portal.py serve
+Restart=on-failure
+RestartSec=5
+UMask=0027
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/hf/employee-keys
+InaccessiblePaths=-/srv/hf/data -/srv/hf/secrets -/srv/hf/panel
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
