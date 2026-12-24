@@ -7,7 +7,6 @@ import socketserver
 import stat
 import struct
 import threading
-import time
 
 SOCKET=Path("/srv/hf/employee-control/admin.sock")
 MAX_REQUEST=4096
@@ -50,7 +49,7 @@ def dispatch(store,sync,req):
         raise ValueError("Invalid control command")
     action=req.get("action")
     if action=="list" and set(req)=={"action"}:
-        return dict(employees=store.list(), **store.directory(),syncing=sync.status())
+        return dict(store.snapshot(),syncing=sync.status())
     if action=="sync" and set(req)=={"action"}:
         sync.trigger()
         return {"ok":True,"queued":True}
@@ -60,9 +59,9 @@ def dispatch(store,sync,req):
     if not isinstance(uid,str) or not uid or len(uid)>256:
         raise ValueError("Invalid employee")
     if action=="enable":
-        found=store.enable(uid)
+        found=store.enable(uid,source="panel")
     else:
-        found=store.revoke(uid,block=action=="disable")
+        found=store.revoke(uid,block=action=="disable",source="panel")
     if not found:
         raise ValueError("Employee not found")
     return {"ok":True,"employee":store.get(uid)}

@@ -69,10 +69,12 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             columns={r["name"] for r in db.execute("PRAGMA table_info(employees)")}
             for name,decl in (("dept_ids","TEXT NOT NULL DEFAULT '[]'"),("directory_active","INTEGER"),
-                              ("directory_seen","REAL NOT NULL DEFAULT 0"),("last_login","REAL NOT NULL DEFAULT 0")):
+                              ("directory_seen","REAL NOT NULL DEFAULT 0"),("last_login","REAL NOT NULL DEFAULT 0"),
+                              ("session_epoch","INTEGER NOT NULL DEFAULT 0")):
                 if name not in columns:
                     db.execute(f"ALTER TABLE employees ADD COLUMN {name} {decl}")
             db.execute("CREATE TABLE IF NOT EXISTS departments(id INTEGER PRIMARY KEY, parent INTEGER, name TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS employee_actions(id INTEGER PRIMARY KEY, ts REAL NOT NULL, userid TEXT NOT NULL, action TEXT NOT NULL, source TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS directory_sync(id INTEGER PRIMARY KEY CHECK(id=1), last_success REAL NOT NULL DEFAULT 0, last_attempt REAL NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '')")
             db.execute("INSERT OR IGNORE INTO directory_sync(id) VALUES(1)")
             existing = db.execute("SELECT corp FROM metadata").fetchall()
@@ -82,31 +84,32 @@ class Store:
                 raise ValueError("Credential database belongs to another DingTalk organization")
         self.path.chmod(0o640)
 
-    def verify_member(self, member, *, now=None, enroll=False):
+    def verify_member(self, member, *, now=None, enroll=False, session=False, expected_epoch=None):
         now = time.time() if now is None else now
         with connect(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT unionid,blocked FROM employees WHERE userid=?",
+            row = db.execute("SELECT unionid,blocked,session_epoch FROM employees WHERE userid=?",
                              (member["userid"],)).fetchone()
             if row is None:
-                if not enroll:
-                    return False
+                if not enroll or expected_epoch is not None:
+                    return None if session else False
                 db.execute("INSERT INTO employees(userid,unionid,name,membership_until,dept_ids,last_login) VALUES(?,?,?,?,?,?)",
                            (member["userid"], member["unionid"], member["name"], now + MEMBERSHIP_TTL,
                             json.dumps(member.get("dept_ids",[])),now))
-                return True
-            if row["unionid"] != member["unionid"] or row["blocked"]:
-                return False
+                return 0 if session else True
+            if (row["unionid"] != member["unionid"] or row["blocked"] or
+                    (expected_epoch is not None and row["session_epoch"]!=expected_epoch)):
+                return None if session else False
             db.execute("UPDATE employees SET name=?,membership_until=?,dept_ids=coalesce(?,dept_ids),"
                        "last_login=CASE WHEN ? THEN ? ELSE last_login END WHERE userid=?",
                        (member["name"], now+MEMBERSHIP_TTL,
                         json.dumps(member["dept_ids"]) if "dept_ids" in member else None,
                         enroll,now,member["userid"]))
-            return True
+            return row["session_epoch"] if session else True
 
     def get(self, userid):
         with connect(self.path, True) as db:
-            row = db.execute("SELECT userid,name,blocked,membership_until,key_suffix,key_created,key_expires "
+            row = db.execute("SELECT userid,name,blocked,membership_until,key_suffix,key_created,key_expires,session_epoch "
                              "FROM employees WHERE userid=?", (userid,)).fetchone()
             return dict(row) if row else None
 
@@ -117,47 +120,75 @@ class Store:
 
     def list(self):
         with connect(self.path, True) as db:
-            rows=[dict(r) for r in db.execute(
-                "SELECT userid,name,blocked,membership_until,key_suffix,key_created,key_expires,dept_ids,"
-                "directory_active,directory_seen,last_login FROM employees ORDER BY userid")]
-            for row in rows:
-                row["dept_ids"]=json.loads(row["dept_ids"])
-            return rows
+            return self._list(db)
 
-    def issue(self, userid, *, now=None):
+    @staticmethod
+    def _list(db):
+        rows=[dict(r) for r in db.execute(
+            "SELECT userid,name,blocked,membership_until,key_suffix,key_created,key_expires,dept_ids,"
+            "directory_active,directory_seen,last_login FROM employees ORDER BY userid")]
+        for row in rows:
+            row["dept_ids"]=json.loads(row["dept_ids"])
+        return rows
+
+    def issue(self, userid, *, now=None, expected_epoch=None):
         now = time.time() if now is None else now
         token = PREFIX + secrets.token_urlsafe(32)
         with connect(self.path) as db:
             updated = db.execute("UPDATE employees SET key_hash=?,key_suffix=?,key_created=?,key_expires=? "
-                                 "WHERE userid=? AND blocked=0 AND membership_until>?",
-                                 (digest(token), token[-6:], now, now+KEY_TTL, userid, now))
+                                 "WHERE userid=? AND blocked=0 AND membership_until>? AND (? IS NULL OR session_epoch=?)",
+                                 (digest(token), token[-6:], now, now+KEY_TTL, userid, now,expected_epoch,expected_epoch))
             if updated.rowcount != 1:
                 raise PermissionError("Employee authorization unavailable")
         return token
 
-    def revoke(self, userid, *, block=False):
+    def revoke(self, userid, *, block=False, expected_epoch=None, source="self"):
         with connect(self.path) as db:
             updated = db.execute("UPDATE employees SET key_hash=NULL,key_suffix=NULL,key_created=NULL,key_expires=NULL,"
                                  "blocked=CASE WHEN ? THEN 1 ELSE blocked END,"
-                                 "membership_until=CASE WHEN ? THEN 0 ELSE membership_until END WHERE userid=?",
-                                 (block, block, userid))
-            return updated.rowcount == 1
+                                 "membership_until=CASE WHEN ? THEN 0 ELSE membership_until END,"
+                                 "last_login=CASE WHEN ? THEN 0 ELSE last_login END,"
+                                 "session_epoch=session_epoch+? WHERE userid=? AND (? IS NULL OR session_epoch=?)",
+                                 (block,block,block,int(block),userid,expected_epoch,expected_epoch))
+            if updated.rowcount==1:
+                db.execute("INSERT INTO employee_actions(ts,userid,action,source) VALUES(?,?,?,?)",
+                           (time.time(),userid,"disable" if block else "revoke",source))
+                return True
+            return False
 
-    def enable(self, userid):
+    def enable(self, userid, *, source="cli"):
         with connect(self.path) as db:
-            return db.execute("UPDATE employees SET blocked=0,membership_until=0 WHERE userid=? AND blocked=1",
-                              (userid,)).rowcount == 1
+            updated=db.execute("UPDATE employees SET blocked=0,membership_until=0,last_login=0,session_epoch=session_epoch+1 WHERE userid=? AND blocked=1",
+                              (userid,))
+            if updated.rowcount==1:
+                db.execute("INSERT INTO employee_actions(ts,userid,action,source) VALUES(?,?,?,?)",
+                           (time.time(),userid,"enable",source))
+                return True
+            return False
 
-    def invalidate_membership(self, userid):
+    def invalidate_membership(self, userid, expected_epoch=None):
         # A confirmed departure removes the API key but does not silently enrol later.
         with connect(self.path) as db:
             db.execute("UPDATE employees SET key_hash=NULL,key_suffix=NULL,key_created=NULL,key_expires=NULL,"
-                       "membership_until=0 WHERE userid=?", (userid,))
+                       "membership_until=0,last_login=0,session_epoch=session_epoch+1 WHERE userid=? AND (? IS NULL OR session_epoch=?)",
+                       (userid,expected_epoch,expected_epoch))
 
     def directory(self):
         with connect(self.path,True) as db:
-            return {"departments":[dict(r) for r in db.execute("SELECT * FROM departments ORDER BY id")],
-                    "sync":dict(db.execute("SELECT last_success,last_attempt,error FROM directory_sync WHERE id=1").fetchone())}
+            db.execute("BEGIN")
+            return self._directory(db)
+
+    @staticmethod
+    def _directory(db):
+        return {"departments":[dict(r) for r in db.execute("SELECT * FROM departments ORDER BY id")],
+                "sync":dict(db.execute("SELECT last_success,last_attempt,error FROM directory_sync WHERE id=1").fetchone())}
+
+    def snapshot(self):
+        # Same read snapshot across employee rows and department hierarchy.
+        with connect(self.path,True) as db:
+            db.execute("BEGIN")
+            events=[dict(r) for r in db.execute("SELECT ts,userid,action,source FROM employee_actions ORDER BY id DESC LIMIT 50")]
+            return dict(employees=self._list(db),actions=events,**self._directory(db))
 
     def sync_error(self):
         with connect(self.path) as db:
@@ -183,5 +214,5 @@ class Store:
                      member["active"],now))
                 if member["active"] is False:
                     db.execute("UPDATE employees SET key_hash=NULL,key_suffix=NULL,key_created=NULL,key_expires=NULL,"
-                               "membership_until=0 WHERE userid=?",(member["userid"],))
+                               "membership_until=0,last_login=0,session_epoch=session_epoch+1 WHERE userid=?",(member["userid"],))
             db.execute("UPDATE directory_sync SET last_success=?,last_attempt=?,error='' WHERE id=1",(now,now))

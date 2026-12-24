@@ -73,6 +73,8 @@ def load():
 def validate_key(key):
     if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", key, re.ASCII):
         raise ValueError("主 API Key 需为 32–128 位字母、数字、下划线或连字符")
+    if key.startswith("hf_emp_"):
+        raise ValueError("hf_emp_ 前缀保留给员工个人密钥，不能作为主 API Key")
     return key
 
 

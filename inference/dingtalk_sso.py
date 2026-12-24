@@ -83,6 +83,8 @@ class DingTalk:
         self.cfg, self.request = cfg, request
         self._token, self._until = "", 0
         self._lock = threading.Lock()
+        self._rate_lock=threading.Lock()
+        self._next_call=0.0
 
     def login_url(self, state):
         return LOGIN + "?" + urlencode({"redirect_uri": self.cfg["portal_url"] + "callback",
@@ -108,8 +110,21 @@ class DingTalk:
             return token
 
     def org(self, path, body):
-        token = self.app_token()
-        result = self.request(OAPI + path + "?" + urlencode({"access_token": token}), body)
+        for attempt in range(2):
+            token=self.app_token()
+            # Directory pagination and periodic checks share a conservative pacing limit.
+            with self._rate_lock:
+                wait=self._next_call-time.monotonic()
+                if wait>0:
+                    time.sleep(wait)
+                self._next_call=time.monotonic()+0.05
+            result=self.request(OAPI+path+"?"+urlencode({"access_token":token}),body)
+            if result.get("errcode") in (40014,42001) and attempt==0:
+                with self._lock:
+                    if self._token==token:
+                        self._until=0
+                continue
+            break
         if result.get("errcode") != 0:
             # Missing or disabled member: deny; permission/rate/outage: fail closed by TTL.
             if result.get("errcode") in (60121, 60111):

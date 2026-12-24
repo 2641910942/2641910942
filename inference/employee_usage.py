@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import re
 from pathlib import Path
 import sqlite3
 import time
@@ -12,6 +13,7 @@ DB = Path("/srv/hf/telemetry/employee-usage.db")
 CHINA = timezone(timedelta(hours=8))
 MAX_JSON = 16 * 1024 * 1024
 MAX_LINE = 1024 * 1024
+USAGE_FRAME=re.compile(rb'"choices"\s*:\s*\[\s*\]')
 
 
 def day(now):
@@ -67,16 +69,17 @@ def exact_usage(value):
     p,c=value.get("prompt_tokens"),value.get("completion_tokens")
     details=value.get("prompt_tokens_details")
     cache=details.get("cached_tokens",0) if isinstance(details,dict) else 0
-    if (type(p) is not int or type(c) is not int or type(cache) is not int or
-            not 0<=p<=10**9 or not 0<=c<=10**9 or not 0<=cache<=p):
+    if type(p) is not int or type(c) is not int or not 0<=p<=10**9 or not 0<=c<=10**9:
         return None
-    return p,c,cache
+    # Prompt/output counts remain valid if the optional cached-token field is absent.
+    return p,c,cache if type(cache) is int and 0<=cache<=p else 0
 
 
 class Meter:
     """Observe only response bytes in memory. Streaming values are cumulative; only final usage counts."""
-    def __init__(self, sse=False, chunked=False, supported=True):
+    def __init__(self, sse=False, chunked=False, supported=True, expected=None):
         self.sse,self.chunked,self.supported=sse,chunked,supported
+        self.expected,self.received=expected,0
         self.buffer=bytearray()
         self.skipping=False
         self.usage=None
@@ -99,6 +102,7 @@ class Meter:
             if len(tail)!=n+2 or not tail.endswith(b"\r\n"):
                 self.supported=False; return
             raw=tail[:-2]
+        self.received+=len(raw)
         if not self.sse:
             if len(self.buffer)+len(raw)>MAX_JSON:
                 self.buffer.clear();self.overflow=True
@@ -124,6 +128,8 @@ class Meter:
         data=line[5:].strip()
         if data==b"[DONE]":
             self.complete=True; return
+        if b'"usage"' not in data or not USAGE_FRAME.search(data):
+            return
         try:
             value=json.loads(data)
         except (ValueError,UnicodeError,RecursionError):
@@ -135,12 +141,12 @@ class Meter:
                 self.usage=valid
 
     def finish(self):
-        if not self.supported:
+        if not self.supported or (self.expected is not None and self.expected!=self.received):
             return False,None
         if not self.sse and not self.overflow:
             try:
                 body=json.loads(self.buffer)
-                if isinstance(body,dict):
+                if isinstance(body,dict) and isinstance(body.get("choices"),list) and not body.get("error"):
                     self.complete=True
                     self.usage=exact_usage(body.get("usage"))
             except (ValueError,UnicodeError,RecursionError):
@@ -180,7 +186,9 @@ def request_usage(handler,size):
                 existing=options.get("include_usage")
                 if existing is None or existing is False:
                     body["stream_options"]={**options,"include_usage":True}
-                    raw=json.dumps(body,ensure_ascii=True,separators=(",",":"),allow_nan=False).encode()
+                    rewritten=json.dumps(body,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode()
+                    if len(rewritten)<=MAX_JSON:
+                        raw=rewritten
     except (ValueError,UnicodeError,RecursionError):
         pass  # Invalid JSON is still handled by the original gateway.
     original=handler.rfile

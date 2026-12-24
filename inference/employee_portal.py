@@ -25,7 +25,7 @@ PORT = 8788
 MODEL = "DeepSeek-V4.1-Flash-1214"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z", re.ASCII)
 ROOT = "/employee/"
-SDK = "https://g.alicdn.com/dingding/dingtalk-jsapi/2.10.3/dingtalk.open.js"
+SDK = "https://g.alicdn.com/dingding/dingtalk-jsapi/3.0.25/dingtalk.open.js"
 
 
 class Sessions:
@@ -56,11 +56,11 @@ class Sessions:
             row = self.states.pop(keys.digest(token), None)
         return row is not None and row[0] > self.clock()
 
-    def login(self, userid):
+    def login(self, userid, epoch):
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         with self.lock:
             self._clean(self.sessions)
-            self.sessions[keys.digest(token)] = (self.clock()+SESSION_TTL, userid, csrf)
+            self.sessions[keys.digest(token)] = (self.clock()+SESSION_TTL, userid, csrf, epoch)
         return token
 
     def get(self, token):
@@ -153,16 +153,18 @@ def server(cfg, store, client, port=PORT, sessions=None):
             if not session:
                 return None
             member = store.get(session[0])
-            return (member, session[1]) if member and not member["blocked"] and member["membership_until"]>time.time() else None
+            return (member, session[1]) if (member and not member["blocked"] and
+                member["membership_until"]>time.time() and member["session_epoch"]==session[2]) else None
 
         def error(self, status, title, msg):
             self.send(status,page(title,f"<p>{escape(msg)}</p><a class='btn' href='{ROOT}'>返回登录</a>"))
 
         def complete_login(self, member):
-            if not store.verify_member(member,enroll=True):
+            epoch=store.verify_member(member,enroll=True,session=True)
+            if epoch is None:
                 raise ding.LoginDenied()
             auth.logout(self.cookies().get(SESSION))
-            token = auth.login(member["userid"])
+            token = auth.login(member["userid"],epoch)
             return self.send(303,cookies=[cookie(STATE),cookie(SESSION,token,SESSION_TTL)],location=ROOT)
 
         def do_GET(self):
@@ -178,17 +180,20 @@ def server(cfg, store, client, port=PORT, sessions=None):
                     return self.send(303,location=ROOT)
                 state, nonce = auth.state(), secrets.token_urlsafe(24)
                 corp = escape(cfg["corp_id"],quote=True)
+                appid = escape(cfg["client_id"],quote=True)
                 body = f"""<p id="status">正在从钉钉读取企业身份…</p>
 <form hidden id="auth" method="post" action="{ROOT}workbench"><input name="state" value="{state}">
-<input name="code" id="code"><input id="corp" value="{corp}"></form>
+<input name="code" id="code"><input id="corp" value="{corp}"><input id="appid" value="{appid}"></form>
 <a class="btn" href="{ROOT}login">浏览器扫码登录</a>
 <script src="{SDK}"></script><script nonce="{nonce}">
 function fail(){{document.getElementById('status').textContent='免登未完成，请使用扫码登录。'}}
 try {{
  dd.ready(function() {{
-  dd.runtime.permission.requestAuthCode({{corpId:document.getElementById('corp').value,
-   onSuccess:function(r){{if(!r.code){{fail();return;}}document.getElementById('code').value=r.code;
-   document.getElementById('auth').submit();}},onFail:fail}});
+  const corpId=document.getElementById('corp').value,clientId=document.getElementById('appid').value;
+  const success=function(r){{if(!r.code){{fail();return;}}document.getElementById('code').value=r.code;
+    document.getElementById('auth').submit();}};
+  if(typeof dd.requestAuthCode==='function')dd.requestAuthCode({{corpId,clientId,success,fail}});
+  else dd.runtime.permission.requestAuthCode({{corpId,onSuccess:success,onFail:fail}});
  }});
  dd.error(fail);
 }} catch(e){{fail();}}
@@ -248,17 +253,20 @@ try {{
                 auth.logout(self.cookies().get(SESSION))
                 return self.send(303,cookies=[cookie(SESSION)],location=ROOT)
             if self.path.endswith("revoke"):
-                store.revoke(user)
+                if not store.revoke(user,expected_epoch=member["session_epoch"]):
+                    return self.error(403,"登录过期","请重新登录。")
                 return self.send(303,location=ROOT)
             # Recheck membership when signing/rotating, not just at original login.
             try:
                 verified=client.member(user)
-                if not store.verify_member(verified):
-                    raise ding.LoginDenied()
-                token=store.issue(user)
-            except (ding.LoginDenied,PermissionError):
-                store.invalidate_membership(user)
+                if not store.verify_member(verified,expected_epoch=member["session_epoch"]):
+                    raise PermissionError()
+                token=store.issue(user,expected_epoch=member["session_epoch"])
+            except ding.LoginDenied:
+                store.invalidate_membership(user,expected_epoch=member["session_epoch"])
                 return self.error(403,"没有访问权限","员工权限已失效。")
+            except PermissionError:
+                return self.error(403,"登录过期","请重新登录。")
             except ding.DirectoryUnavailable:
                 return self.error(503,"暂时无法签发","钉钉通讯录暂不可用。")
             return self.send(200,dashboard(cfg,store.get(user),csrf,token))
@@ -300,7 +308,7 @@ def main():
     elif args.action in ("revoke","disable","enable"):
         if not args.userid:
             parser.error("userid is required")
-        found = store.enable(args.userid) if args.action=="enable" else store.revoke(args.userid,block=args.action=="disable")
+        found = store.enable(args.userid,source="cli") if args.action=="enable" else store.revoke(args.userid,block=args.action=="disable",source="cli")
         if not found:
             parser.error("employee not found")
         print("Updated")

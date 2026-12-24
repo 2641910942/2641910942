@@ -90,6 +90,19 @@ class ProviderContract(unittest.TestCase):
         with self.assertRaises(ding.LoginDenied):
             client.oauth("code-test")
 
+    def test_expired_application_token_refreshed_once(self):
+        count={"token":0,"org":0}
+        def req(url,body=None,headers=None):
+            if "/gettoken?" in url:
+                count["token"]+=1
+                return {"errcode":0,"access_token":"t"+str(count["token"]),"expires_in":7200}
+            count["org"]+=1
+            if count["org"]==1:
+                return {"errcode":40014}
+            return {"errcode":0,"result":{"userid":"alice","unionid":"u-alice","name":"员工甲","active":True,"dept_id_list":[10]}}
+        self.assertEqual(ding.DingTalk(CFG,req).member("alice"),dict(ALICE,dept_ids=[10]))
+        self.assertEqual(count,{"token":2,"org":2})
+
     def test_config_validation(self):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t)/"config.json"
@@ -216,6 +229,10 @@ class HTTPFlow(unittest.TestCase):
             store.revoke("bob",block=True)
             self.assertEqual(req(api,"GET","/v1/models",auth=bk)[0],401)
             self.assertEqual(req(app,"POST","/employee/key",urlencode({"csrf":bc}),bob)[0],403)
+            # Re-enabling does NOT revive a previously logged-in browser session.
+            store.enable("bob"); store.verify_member(BOB,enroll=True)
+            self.assertEqual(req(app,"POST","/employee/key",urlencode({"csrf":bc}),bob)[0],403)
+            fresh,fc=login("bob"); self.assertTrue(issue(fresh,fc))
             self.assertNotIn(bk.encode(),db.read_bytes())
 
 if __name__=="__main__":

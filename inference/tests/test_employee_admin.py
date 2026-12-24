@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import socket
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -122,6 +123,11 @@ class Accounting(unittest.TestCase):
         m.feed(b'data: {"choices":[{}],"usage":{"prompt_tokens":2,"completion_tokens":3}}\n\ndata: [DONE]\n\n')
         self.assertEqual(m.finish(),(True,None))
         self.assertIsNone(usage.exact_usage({"prompt_tokens":True,"completion_tokens":1}))
+        self.assertEqual(usage.exact_usage({"prompt_tokens":1,"completion_tokens":2,
+                          "prompt_tokens_details":{"cached_tokens":None}}),(1,2,0))
+        incomplete=usage.Meter(expected=200)
+        incomplete.feed(b'{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}}')
+        self.assertEqual(incomplete.finish(),(False,None))
 
     def test_real_gateway_sse_json_and_panel(self):
         with ExitStack() as stack:
@@ -169,6 +175,47 @@ class Accounting(unittest.TestCase):
             self.assertEqual(request(api,"GET","/v1/models",a)[0],401)
             self.assertEqual(request(console,"POST","/api/employees",admin,{"action":"sync"})[0],202)
             self.assertEqual(request(console,"POST","/api/employees",admin,{"action":"disable","userid":"bob","cmd":"id"})[0],400)
+
+    def test_queued_key_rechecked_and_ledger_failure_isolated(self):
+        with ExitStack() as stack:
+            tmp=Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            db=tmp/"keys.db"; store=keys.Store(db,CFG["corp_id"])
+            store.verify_member(ALICE,enroll=True); store.verify_member(BOB,enroll=True)
+            a,b=store.issue("alice"),store.issue("bob")
+            started,release=threading.Event(),threading.Event()
+            class Slow(Backend):
+                def do_POST(self):
+                    if not started.is_set():
+                        started.set(); release.wait(5)
+                    super().do_POST()
+            node=stack.enter_context(live(ThreadingHTTPServer(("127.0.0.1",0),Slow)))
+            node.model,node.events=runtime.MODEL,[]
+            server=gateway.server([node.server_port],KEY,0,limit=1,employee_db=db,usage_db=tmp/"usage.db")
+            api=stack.enter_context(live(server)).server_port
+            body={"model":runtime.MODEL,"messages":[{"role":"user","content":"queue"}],"stream":False}
+            response={}
+            first=threading.Thread(target=lambda:response.update(first=request(api,"POST","/v1/chat/completions",a,body)))
+            second=threading.Thread(target=lambda:response.update(second=request(api,"POST","/v1/chat/completions",b,body)))
+            first.start()
+            try:
+                self.assertTrue(started.wait(3))
+                second.start()
+                deadline=time.monotonic()+3
+                while not server.traffic.gate.snapshot()["waiting"] and time.monotonic()<deadline:
+                    time.sleep(.01)
+                self.assertEqual(server.traffic.gate.snapshot()["waiting"],1)
+                store.revoke("bob",block=True)
+            finally:
+                release.set();first.join(6)
+                if second.ident: second.join(6)
+            self.assertEqual(response["first"][0],200)
+            self.assertEqual(response["second"][0],401)
+            self.assertEqual(len(node.events),1)
+            self.assertEqual(server.traffic.gate.snapshot()["running"],0)
+            broken=stack.enter_context(live(gateway.server([node.server_port],KEY,0,employee_db=db,
+                    usage_db=tmp/"missing"/"usage.db"))).server_port
+            self.assertEqual(request(broken,"GET","/v1/models",KEY)[0],200)
+            self.assertEqual(request(broken,"POST","/v1/chat/completions",a,body)[0],503)
 
     def test_local_socket_peer_auth(self):
         with tempfile.TemporaryDirectory() as t:

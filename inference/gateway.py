@@ -5,6 +5,7 @@ import ipaddress
 import re
 import select
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -66,9 +67,16 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
         raise ValueError("Use a separate, nonempty worker key")
     gate = Admission(ports, limit, worker_limit, queue_limit, api_wait, worker_wait)
     traffic = Traffic(gate)
-    ledger = employee_usage.Ledger(usage_db) if usage_db is not None else None
+    ledger=None
+    if usage_db is not None:
+        try:
+            ledger=employee_usage.Ledger(usage_db)
+        except (OSError,sqlite3.Error):
+            # An optional SSO accounting failure must not take down the existing master API.
+            print("Employee usage ledger unavailable; employee keys disabled",flush=True)
     probe = ModelProbe(host="127.0.0.1", tp8_port=0, hf_ports=ports, cache_ttl_s=2)
     current = ContextVar("gateway_request")
+    current_employee = ContextVar("gateway_employee", default=None)
 
     class Router(dp.HyperFlareDualRouter):
         def acquire(self, path, payload, *, healthy_ports, raw_len, headers):
@@ -79,7 +87,15 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
             def choose(eligible):
                 return route(path, payload, healthy_ports=eligible, raw_len=raw_len, headers=headers)
 
-            return gate.acquire(current.get(), payload, healthy_ports, choose)
+            lease=gate.acquire(current.get(), payload, healthy_ports, choose)
+            employee=current_employee.get()
+            if employee is not None:
+                auth=headers.get("Authorization","")
+                supplied=(auth[7:] if auth.lower().startswith("bearer ") else headers.get("x-api-key","")).strip()
+                if employee_keys.identify(supplied,employee_db)!=employee:
+                    super().release(lease,ok=False)
+                    raise Rejected(401,"employee key revoked during queue")
+            return lease
 
     router = Router(ports=ports, max_inflight=gate.per_port)
     probe.on_backend_switch(router.reset)
@@ -122,7 +138,8 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
                 self.employee_meter=employee_usage.Meter(
                     sse="text/event-stream" in info.get("content-type","").lower(),
                     chunked=info.get("transfer-encoding","").lower()=="chunked",
-                    supported=info.get("content-encoding","identity").lower()=="identity")
+                    supported=info.get("content-encoding","identity").lower()=="identity",
+                    expected=int(info["content-length"]) if info.get("content-length","").isdigit() else None)
                 self.wfile=employee_usage.Writer(self.wfile,self.employee_meter)
 
         def _check_auth(self):
@@ -147,6 +164,8 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
             self.connection.settimeout(65)
             if not self._check_auth():
                 return self._send_json(401, {"error": "authentication required"})
+            if self.employee and usage_db is not None and ledger is None:
+                return self._send_json(503,{"error":"employee usage ledger unavailable"})
             if self.command == "GET" and self.path == "/v1/models":
                 if not probe.detect()["online"]:
                     return self._send_json(503, {"error": "model not ready"})
@@ -199,9 +218,10 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
             try:
                 with gate.request(self.worker, size, lambda: bool(poll.poll(0))) as ticket:
                     token = current.set(ticket)
+                    emp_token=current_employee.set(self.employee)
                     try:
-                        # The upstream handler parses once and passes the original bytes
-                        # through unchanged, including tools, message history and SSE flags.
+                        # Employee streams request engine usage; nonemployee bodies pass unchanged.
+                        # Tool arguments, model, messages and generated text are not altered.
                         restored = employee_usage.request_usage(self,size) if self.measure_employee else None
                         if self.measure_employee and restored is None:
                             return self._send_json(400, {"error":"incomplete request body"},keep_alive=False)
@@ -212,6 +232,7 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
                                 self.rfile, oldlen=restored
                                 self.headers.replace_header("Content-Length",oldlen)
                     finally:
+                        current_employee.reset(emp_token)
                         current.reset(token)
             except Rejected as exc:
                 if exc.status == 499:
