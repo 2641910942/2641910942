@@ -111,9 +111,7 @@ def demo(page):
         expect(page.locator("#empRows")).to_contain_text("已禁用")
         page.click('[data-emp-action="enable"][data-emp-id="demo-001"]')
         page.click("#apply")
-        expect(page.locator("#empRows tr").filter(has_text="alice")).to_contain_text("未登录")
-            assert store.get("alice")["last_login"] == 0
-            assert not store.get("alice")["blocked"]
+        expect(page.locator("#empRows")).to_contain_text("未签发")
         page.fill("#empSearch","")
         page.select_option("#empDept","")
         page.click("#syncEmployees")
@@ -263,7 +261,9 @@ def employee_ui(page,tmp):
             expect(page.locator("#empRows")).to_contain_text("已禁用")
             assert not keys.accepts(a,keydb)
             page.click('[data-emp-action="enable"][data-emp-id="alice"]'); page.click("#apply")
-            expect(page.locator("#empRows")).to_contain_text("未签发")
+            expect(page.locator("#empRows tr").filter(has_text="alice")).to_contain_text("未登录")
+            assert store.get("alice")["membership_until"] == 0
+            assert not store.get("alice")["blocked"]
             assert not keys.accepts(a,keydb)
             page.click("#syncEmployees")
             expect(page.locator("#empStatus")).to_contain_text("同步中")
