@@ -1,0 +1,11 @@
+{
+  "name": "OpenClaw",
+  "version": "2026.12.19",
+  "platform": "linux/amd64",
+  "license": "MIT",
+  "upstream": "ghcr.io/openclaw/openclaw@sha256:dd532a0da0055bee07a99650040602d974d64fe92e87de338e897ab5de7db7bf",
+  "upstream_release": "https://github.com/openclaw/openclaw/releases/tag/v2026.12.19",
+  "upstream_package": "https://github.com/openclaw/openclaw/pkgs/container/openclaw/1833732028?tag=2026.12.19",
+  "mirror": "ghcr.io/2641910942/deepseek-digital-worker-openclaw@sha256:dd532a0da0055bee07a99650040602d974d64fe92e87de338e897ab5de7db7bf",
+  "mirror_tag": "ghcr.io/2641910942/deepseek-digital-worker-openclaw:2026.12.19-amd64"
+}

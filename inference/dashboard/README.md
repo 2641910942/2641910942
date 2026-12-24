@@ -125,7 +125,7 @@ sudo env HF_API_GID="$(id -g hf-api)" docker compose -f workers/compose.yaml run
 
 预期输出 `1214 worker API and SSE OK`，并在连接明细中看到来自私有网桥的容器 IP。若失败检查 br-hf-workers、API 日志、网桥到主机 18000 端口的防火墙规则和密钥组权限，不要开放外网或授予容器特权。员工网桥入口仅接受员工密钥。密钥轮换后需重启 API 并重建使用旧文件挂载的容器。
 
-[Compose 文件](../workers/compose.yaml) 提供接入探针和通用限制。具体员工应用镜像由业务选定。沿用 x-worker 的 cgroup_parent、私有网络和只读密钥挂载，应用从 WORKER_KEY_FILE 读出令牌，传入 OpenAI SDK 的 api_key。默认无 GPU、无外网、无宿主机 Docker socket。按需另行配置受控出口。仅给应用挂载其自己的工作目录，不能挂载整个数据盘。独立容器示例上限 4 GiB、2 核，整组硬上限 32 GiB、软阈值 24 GiB、CPU 时间相当于 16 个逻辑核，默认员工共享 8 路执行额度且计入当前网关总上限。配额不预分配内存，也不约束未加入该组的容器。上线用 docker inspect 和 systemd-cgls 核对实际父组。
+[Compose 文件](../workers/compose.yaml) 提供接入探针和通用限制。另提供固定版本 [OpenClaw 数字员工镜像与使用手册](../workers/openclaw/README.md)，以实际镜像备份工作流和真机测试为准。其他业务应用镜像由业务选定。沿用 x-worker 的 cgroup_parent、私有网络和只读密钥挂载，应用从 WORKER_KEY_FILE 读出令牌，传入 OpenAI SDK 的 api_key。默认无 GPU、无外网、无宿主机 Docker socket。按需另行配置受控出口。仅给应用挂载其自己的工作目录，不能挂载整个数据盘。独立容器示例上限 4 GiB、2 核，整组硬上限 32 GiB、软阈值 24 GiB、CPU 时间相当于 16 个逻辑核，默认员工共享 8 路执行额度且计入当前网关总上限。配额不预分配内存，也不约束未加入该组的容器。上线用 docker inspect 和 systemd-cgls 核对实际父组。
 
 ## 企业员工管理（可选钉钉 SSO）
 

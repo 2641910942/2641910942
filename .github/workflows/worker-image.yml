@@ -1,0 +1,69 @@
+name: Mirror digital worker image
+on:
+  push:
+    branches:
+      - feature/dingtalk-employee-sso
+      - main
+    paths:
+      - 'inference/workers/openclaw/**'
+      - '.github/workflows/worker-image.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: hf-openclaw-image-mirror
+  cancel-in-progress: false
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SOURCE: ghcr.io/openclaw/openclaw@sha256:dd532a0da0055bee07a99650040602d974d64fe92e87de338e897ab5de7db7bf
+      MIRROR: ghcr.io/2641910942/deepseek-digital-worker-openclaw
+      VERSION: 2026.12.19-amd64
+      DIGEST: sha256:dd532a0da0055bee07a99650040602d974d64fe92e87de338e897ab5de7db7bf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Check lock and Compose
+        working-directory: inference/workers/openclaw
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os
+          l=json.load(open("image.lock.json"))
+          assert l["upstream"]==os.environ["SOURCE"]
+          assert l["mirror"]==os.environ["MIRROR"]+"@"+os.environ["DIGEST"]
+          assert l["mirror_tag"]==os.environ["MIRROR"]+":"+os.environ["VERSION"]
+          PY
+          sh -n entrypoint.sh
+          HF_API_GID=1000 WORKER_STATE_DIR=/tmp/hf-worker docker compose config --quiet
+      - name: Test the official pinned executable and application configuration
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$SOURCE"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --entrypoint node "$SOURCE" /app/dist/index.js --version | grep -F '2026.12.19'
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --entrypoint node "$SOURCE" /app/dist/index.js agent exec --help
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --entrypoint node \
+            -e HF_WORKER_KEY=synthetic-local-test-only \
+            -e OPENCLAW_CONFIG_PATH=/etc/hf-worker/openclaw.json \
+            -v "$PWD/inference/workers/openclaw/openclaw.json:/etc/hf-worker/openclaw.json:ro" \
+            "$SOURCE" /app/dist/index.js config validate
+      - name: Copy exact AMD64 manifest and layers to owner's GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo
+          printf '%s' "$GHCR_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          trap 'skopeo logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          skopeo copy --preserve-digests --retry-times 3 "docker://$SOURCE" "docker://$MIRROR:$VERSION"
+          actual=$(skopeo inspect --format '{{.Digest}}' "docker://$MIRROR:$VERSION")
+          test "$actual" = "$DIGEST"
+          echo "## Verified digital worker mirror" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$MIRROR@$actual\` (Linux AMD64)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Source image version and config smoke tests passed; destination digest verified." >> "$GITHUB_STEP_SUMMARY"

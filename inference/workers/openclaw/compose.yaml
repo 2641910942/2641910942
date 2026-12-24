@@ -1,0 +1,64 @@
+# Dedicated digital worker, not the inference engine or employee SSO.
+# One state directory and one container at a time per trusted worker.
+name: hf-openclaw
+services:
+  worker:
+    image: ghcr.io/2641910942/deepseek-digital-worker-openclaw@sha256:dd532a0da0055bee07a99650040602d974d64fe92e87de338e897ab5de7db7bf
+    platform: linux/amd64
+    cgroup_parent: hfworkers.slice
+    cpus: 2.0
+    mem_limit: 4g
+    memswap_limit: 4g
+    pids_limit: 256
+    user: "1000:1000"
+    group_add:
+      - "${HF_API_GID:?set HF_API_GID to hf-api group ID}"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=512m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [model]
+    extra_hosts:
+      hf-api: "172.30.121.1"
+    working_dir: /app
+    environment:
+      HOME: /work/home
+      OPENCLAW_CONFIG_PATH: /etc/hf-worker/openclaw.json
+      NVIDIA_VISIBLE_DEVICES: void
+      NO_PROXY: "hf-api,172.30.121.1"
+    entrypoint: ["/bin/sh", "/etc/hf-worker/entrypoint.sh"]
+    command: ["--version"]
+    volumes:
+      - type: bind
+        source: ./entrypoint.sh
+        target: /etc/hf-worker/entrypoint.sh
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./openclaw.json
+        target: /etc/hf-worker/openclaw.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${WORKER_STATE_DIR:?set per-worker absolute directory}"
+        target: /work
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/hf/secrets/workers.key
+        target: /run/secrets/hf_worker_key
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
+networks:
+  model:
+    external: true
+    name: hf-workers
