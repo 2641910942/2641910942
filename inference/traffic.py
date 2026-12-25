@@ -14,6 +14,7 @@ class Traffic:
         self.started = time.time()
         self.keys = keys
         self.jobs = None
+        self.monitor = None
 
     def change(self, peer, event, worker=None, code=0, duration=0, *, incomplete=False):
         now = time.time()
@@ -47,6 +48,7 @@ class Traffic:
             peers = [dict(row) for row in self.rows.values()]
         access, clients = self.keys.snapshot() if self.keys else (None, [])
         return dict(mode=mode, time=time.time(), since=self.started, peers=peers,
+                    company=self.monitor.snapshot() if self.monitor else {},
                     access=access, clients=clients, jobs=self.jobs, admission=self.gate.snapshot() if self.gate else None,
                     **{k: sum(p[k] for p in peers) for k in ("tcp", "active", "workers")})
 

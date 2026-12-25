@@ -2,7 +2,7 @@
 
 ### DeepSeek 1214 单机推理
 
-[Agent 接手手册](inference/README.md) · [上架与验收](inference/RUNBOOK.md) · [看板和 API](inference/dashboard/README.md) · [代码审查](inference/REVIEW.md)
+[Agent 接手手册](inference/README.md) · [上架与验收](inference/RUNBOOK.md) · [看板和 API](inference/dashboard/README.md) · [钉钉领 Key 和员工用量](inference/COMPANY.md) · [代码审查](inference/REVIEW.md)
 
 接手本项目的 Agent 请先读 [维护约定](inference/AGENTS.md)，再进入 `inference/`。首次接手先确认当前目录、Git 版本和工作区改动，区分云端开发环境与已授权的目标服务器。
 

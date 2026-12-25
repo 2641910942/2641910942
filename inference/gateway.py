@@ -6,13 +6,16 @@ import json
 import re
 import select
 import socket
+import sqlite3
 import sys
 import threading
 import time
 
 import access
 import client_keys
+import company
 from admission import Admission, Rejected
+from metering import Meter, Monitor
 import settings
 from traffic import Traffic
 from runtime import MODEL, PORTS
@@ -57,7 +60,7 @@ def gate_options(mode, cfg):
 
 
 def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="127.0.0.1",
-           binding=None, worker_key=None, worker_limit=WORKER_LIMIT, queue_limit=settings.DEFAULT["queueLimit"],
+           binding=None, office=None, worker_key=None, worker_limit=WORKER_LIMIT, queue_limit=settings.DEFAULT["queueLimit"],
            api_wait=settings.DEFAULT["apiWait"], worker_wait=settings.DEFAULT["workerWait"]):
     if not key:
         raise ValueError("Missing API key")
@@ -66,6 +69,8 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
     gate = Admission(ports, limit, worker_limit, queue_limit, api_wait, worker_wait)
     keys = client_keys.HotKeys(binding, worker_key) if binding else None
     traffic = Traffic(gate, keys)
+    monitor = Monitor(office, gate) if office else None
+    traffic.monitor = monitor
     probe = ModelProbe(host="127.0.0.1", tp8_port=0, hf_ports=ports, cache_ttl_s=2)
     router = dp.HyperFlareDualRouter(ports=ports, max_inflight=gate.per_port)
     probe.on_backend_switch(router.reset)
@@ -97,6 +102,7 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
 
         def _check_auth(self):
             # Re-evaluate each keep-alive request.
+            self.account = ""
             auth = self.headers.get("Authorization", "")
             supplied = (auth[7:] if auth.lower().startswith("bearer ")
                         else self.headers.get("x-api-key", "")).strip()
@@ -107,11 +113,25 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
                 return self.worker
             if self.worker:
                 return self.client_address[0] == "127.0.0.1"
-            return keys.verify(supplied) if keys else super()._check_auth()
+            if not keys:
+                return super()._check_auth()
+            identity = keys.identify(supplied)
+            if identity == "primary":
+                return True
+            if monitor:
+                monitor.refresh()
+                if not identity and re.fullmatch(r"sk-dd-[\w-]{43}", supplied, re.ASCII):
+                    identity = office.authenticate(supplied)
+            self.account = identity or ""
+            return bool(identity)
 
         def _handle(self):
             self.connection.settimeout(65)
-            if not self._check_auth():
+            try:
+                authenticated = self._check_auth()
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                return self._send_json(503, {"error": "account service unavailable"})
+            if not authenticated:
                 return self._send_json(401, {"error": "authentication required"})
             if self.command == "GET" and self.path == "/v1/models":
                 if not probe.detect()["online"]:
@@ -130,10 +150,14 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
             ip = self.client_address[0]
             self.status_code = 0
             self.incomplete = False
+            self.signature = None
+            self.meter = Meter() if monitor and self.account else None
             traffic.change(ip, "start", self.worker)
             try:
                 return self._admit(size)
             finally:
+                if self.meter:
+                    monitor.finish(self.account, self.status_code, self.incomplete, self.meter, self.signature)
                 traffic.change(ip, "end", self.worker, self.status_code, time.monotonic() - start,
                                incomplete=self.incomplete)
 
@@ -156,7 +180,7 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
             poll = select.poll()
             poll.register(self.connection, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
             try:
-                with gate.request(self.worker, size, lambda: bool(poll.poll(0))) as ticket:
+                with gate.request(self.worker, size, lambda: bool(poll.poll(0)), self.account) as ticket:
                     ticket.probe = canary
                     body = self.rfile.read(size)
                     if len(body) != size:
@@ -167,6 +191,8 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
                         raise Rejected(400, "invalid JSON") from exc
                     if not isinstance(payload, dict) or payload.get("model") != MODEL:
                         raise Rejected(400, f"expected JSON for {MODEL}")
+                    if self.meter:
+                        self.signature = hash(body)
                     target = probe.detect()
                     if not target["online"]:
                         probe.invalidate()
@@ -178,7 +204,7 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
 
                     lease = gate.acquire(ticket, payload, target["ports"], choose)
                     try:
-                        self._forward(lease, body)
+                        self._forward(lease, self.meter.prepare(body, payload) if self.meter else body)
                     finally:
                         router.release(lease, ok=200 <= self.status_code < 300 and not self.incomplete)
             except Rejected as exc:
@@ -228,7 +254,8 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
             self._write_connection_headers(chunked and self._client_wants_keep_alive())
             self.end_headers()
             tail = b""
-            while data := response.read1(65536):
+            chunks = self.meter.chunks(response, sse) if self.meter else iter(lambda: response.read1(65536), b"")
+            for data in chunks:
                 if sse:
                     tail = (tail + data)[-128:]
                 if chunked:
@@ -276,7 +303,7 @@ if __name__ == "__main__":
     mode = sys.argv[1]
     binding, key, cfg = access.load(), read_key(), settings.load()
     host, port = access.check_local(binding["base"])
-    with server(PORTS[mode], key, listen=port, host=host, binding=binding, worker_key=workers,
+    with server(PORTS[mode], key, listen=port, host=host, binding=binding, office=company.installed(), worker_key=workers,
                 **gate_options(mode, cfg)) as api:
         api.traffic.jobs = cfg["jobs"]
         stop = threading.Event()

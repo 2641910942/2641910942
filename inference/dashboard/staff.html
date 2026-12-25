@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>个人 API 工作台</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f7fb;color:#142238;font:14px/1.6 system-ui,"Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1100px;margin:auto;padding:36px 24px}
+h1,h2,p{margin:0}
+h1{font-size:25px;letter-spacing:.03em}
+h2{font-size:17px}
+p,small,label{color:#53657c;font-size:13px}
+small{display:block;margin:6px 0}
+button,a{cursor:pointer;text-decoration:none;font:inherit;display:inline-block;border-radius:8px;border:1px solid #dbe4ed;color:#31475e;background:white;padding:7px 15px}
+button:hover,a:hover{border-color:#007869}
+button:disabled{opacity:.52;cursor:default}
+.primary,button[aria-pressed=true]{background:#007869;color:white;border-color:#007869}
+section,#login{padding:24px;background:#fff;border:1px solid #dfe6ef;border-radius:16px;box-shadow:0 3px 16px #233b5d05;margin:18px 0}
+#login{margin:14vh auto;max-width:400px;padding:32px}
+#login p{margin:18px 0 26px}
+#login a{display:block;text-align:center;padding:11px}
+.row{display:flex;align-items:center;gap:9px;flex-wrap:wrap;justify-content:space-between}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:23px 0}
+.stats>div{background:#f5f8fc;padding:14px;border-radius:10px}
+strong{font-size:clamp(19px,2vw,27px);display:block;line-height:1.3}
+#bars{display:flex;align-items:flex-end;gap:6px;height:150px;border-bottom:1px solid #dfe6ef;margin:10px 0 5px}
+#bars button{display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;flex:1;min-width:0;max-width:64px;padding:0;border:none;background:none;border-radius:3px}
+#bars button:hover,#bars button:focus{background:#edf3fa}
+i{display:inline-block;width:10px;height:10px;border-radius:3px;background:#467ccf;margin-right:4px}
+.out{background:#00927e}
+#bars i{width:72%;margin:0;border-radius:2px}
+#fields{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:20px 0}
+code,#secret{overflow-wrap:anywhere;display:block;padding:10px 12px;border-radius:8px;font:14px/1.6 monospace;background:#f2f6fb;margin-top:6px}
+#issued{padding:14px;background:#fffaed;border-radius:10px;margin-top:16px}
+#issued b,#err{color:#96450b}
+#secret{background:white;margin-bottom:10px;user-select:all}
+#err{margin-bottom:10px}
+#name{overflow-wrap:anywhere}
+#summary{color:#007869}
+[hidden]{display:none!important}
+@media(max-width:710px){
+main{padding:18px 12px}section{padding:15px}h1{font-size:20px}
+.stats{grid-template-columns:1fr 1fr;gap:7px;margin:15px 0}.stats>div{padding:10px}
+#fields{grid-template-columns:1fr}button{padding:6px 10px}#bars{gap:1px}small,p{font-size:12px}
+}
+</style>
+</head>
+<body>
+<main>
+<p id="err" role="alert"></p>
+<div id="login" hidden>
+  <h1>个人 API 工作台</h1>
+  <p>使用本企业的钉钉账号登录，领取专属 API Key，查看个人用量和可用并发。</p>
+  <a class="primary" href="/staff/login">使用钉钉登录</a>
+</div>
+<div id="home" hidden>
+  <header class="row">
+    <div><h1>个人 API 工作台</h1><p id="name"></p></div>
+    <button id="logout">退出登录</button>
+  </header>
+  <section>
+    <div class="row"><h2>我的用量</h2><div id="periods">
+      <button data-period="day">今天</button> <button data-period="week">本周</button> <button data-period="month">本月</button>
+    </div></div>
+    <p id="range"></p>
+    <div class="stats" id="stats"></div>
+    <div class="row"><p><i></i>输入 Token　<i class="out"></i>输出 Token</p><p id="detail"></p></div>
+    <div id="bars" aria-label="每日用量"></div>
+    <div class="row"><small id="start"></small><small id="end"></small></div>
+    <p id="errors"></p>
+  </section>
+  <section>
+    <div class="row"><h2>模型接入</h2><b id="summary"></b></div>
+    <p id="rule"></p>
+    <div id="fields"><label>API 地址 · Base URL<code id="api"></code></label><label>模型名称<code id="model"></code></label></div>
+    <div class="row"><p id="keyInfo"></p><button class="primary" id="claim"></button></div>
+    <div id="issued" hidden>
+      <b>仅本次显示，请立即保存到安全的位置。</b>
+      <code id="secret"></code>
+      <button id="copy">复制 Key</button> <button id="dismiss">已保存，隐藏</button>
+    </div>
+  </section>
+  <p>统计按北京时间结算，约每 10 秒刷新。换 Key 后历史用量保留。请勿将个人 Key 分享给他人。</p>
+</div>
+</main>
+<script nonce="__NONCE__">
+"use strict";
+const $ = id => document.getElementById(id);
+const fmt = v => Number(v).toLocaleString("en-US");
+const compact = v => v>=1e6?(v/1e6).toFixed(2)+"M":v>=10000?(v/1e3).toFixed(1)+"K":fmt(v);
+let current, period="day", seq=0, busy=false;
+function clearKey() {
+  $("issued").hidden=true;
+  $("secret").textContent="";
+  $("copy").textContent="复制 Key";
+}
+function signedOut(){
+  clearKey();
+  $("home").hidden=true;
+  $("login").hidden=false;
+  current=null;
+  const reason=new URLSearchParams(location.search).get("error");
+  $("err").textContent=({state:"登录已失效，请重试。", member:"仅限本企业在职员工登录。", login:"钉钉验证失败，请稍后重试或联系管理员。"})[reason] || "";
+}
+function draw(data) {
+  const {me,online}=data, {live:l,usage:u,rule:r}=me;
+  $("home").hidden=false;
+  $("login").hidden=true;
+  $("err").textContent="";
+  $("name").textContent=me.name+" · 钉钉企业账号";
+  $("range").textContent=data.start+" 至 "+data.end;
+  document.querySelectorAll("[data-period]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.period===period));
+  $("stats").innerHTML=[
+    ["请求次数",compact(u.requests),u.errors+" 次失败"],
+    ["输入 Token",compact(u.input),"缓存命中 "+compact(u.cached)],
+    ["输出 Token",compact(u.output),"总计 "+compact(u.input+u.output)],
+    ["缓存命中率",u.input?(100*u.cached/u.input).toFixed(1)+"%":"—","按输入 Token 计算"]
+  ].map(([title,value,hint])=>`<div><p>${title}</p><strong>${value}</strong><small>${hint}</small></div>`).join("");
+  const days=[];
+  for(let t=Date.parse(data.start);t<=Date.parse(data.end);t+=86400000){
+    const day=new Date(t).toISOString().slice(0,10);
+    days.push(me.history.find(d=>d.day===day)||{day,input:0,output:0});
+  }
+  const max=Math.max(1,...days.map(d=>d.input+d.output));
+  $("bars").replaceChildren();
+  for(const d of days){
+    const bar=document.createElement("button");
+    bar.title=d.day.slice(5)+"　输入 "+fmt(d.input)+"　输出 "+fmt(d.output);
+    bar.setAttribute("aria-label",bar.title);
+    bar.innerHTML=`<i class="out" style="height:${d.output*100/max}%"></i><i style="height:${d.input*100/max}%"></i>`;
+    bar.onmouseenter=bar.onfocus=bar.onclick=()=>$("detail").textContent=bar.title;
+    $("bars").appendChild(bar);
+  }
+  $("bars").lastChild.onclick();
+  $("start").textContent=data.start;
+  $("end").textContent=data.end===data.start?"":data.end;
+  $("errors").textContent=`429 限流 ${u.rejected} 次 · 中断 ${u.incomplete} 次 · 缺少用量回执 ${u.missing} 次`;
+  $("summary").textContent=online?`运行 ${l.active||0} · 借用 ${l.borrowed||0} · 排队 ${l.waiting||0}`:"网关离线";
+  $("rule").textContent=`基础并发 ${r.base} · ${r.borrow?"空闲时最多 "+r.burst+" 路":"共享关闭"} · 最多排队 ${r.queue} 路${data.synced?"":" · 配额等待网关确认"}`;
+  $("api").textContent=data.api;
+  $("model").textContent=data.model;
+  $("keyInfo").textContent=!r.enabled?"账户已停用，请联系管理员":me.id?
+    "Key 指纹 "+me.id+" · "+(me.active?"有效":"已撤销，请重新领取"):"尚未领取 Key";
+  $("claim").textContent=me.active?"更换 Key":"领取 API Key";
+  $("claim").disabled=!r.enabled||busy;
+}
+async function api(path, body) {
+  const res=await fetch("/staff/"+path, {cache:"no-store",...(body?{method:"POST",
+    headers:{"Content-Type":"application/json","X-CSRF":current.csrf},body:JSON.stringify(body)}:{})});
+  if(res.status===401){signedOut();return null}
+  if(!res.ok) throw Error(res.status===409?"领取状态已变化，请刷新后核对。":"请求失败，请稍后重试。");
+  return res.json();
+}
+async function refresh(){
+  const n=++seq;
+  try{
+    const data=await api("me?period="+period);
+    if(n!==seq||!data)return;
+    if(current && (current.me.id!==data.me.id || !data.me.active))clearKey();
+    current=data;
+    draw(data);
+  }catch(e){$("err").textContent=e.message;$("claim").disabled=true}
+}
+$("claim").onclick=async()=>{
+  if(!current||busy||(current.me.active&&!confirm("新 Key 生效后旧 Key 将立即失效，继续更换？")))return;
+  ++seq;
+  busy=true;
+  $("claim").disabled=true;
+  clearKey();
+  try{
+    const result=await api("claim",{previous:current.me.id});
+    if(!result)return;
+    $("secret").textContent=result.key;
+    $("issued").hidden=false;
+    current.me.id=result.id;
+    current.me.active=true;
+    await refresh();
+  }catch(e){$("err").textContent=e.message}
+  finally{busy=false;$("claim").disabled=!current?.me.rule.enabled}
+};
+$("copy").onclick=async()=>{
+  try{await navigator.clipboard.writeText($("secret").textContent);$("copy").textContent="已复制"}
+  catch{$("copy").textContent="请手动复制"}
+};
+$("dismiss").onclick=clearKey;
+$("logout").onclick=async()=>{
+  if(busy||!current)return;
+  ++seq;
+  clearKey();
+  try{await api("logout",{});location.replace("/staff/")}
+  catch(e){$("err").textContent=e.message}
+};
+document.querySelectorAll("[data-period]").forEach(b=>b.onclick=()=>{
+  if(!busy){period=b.dataset.period;refresh()}
+});
+window.addEventListener("pagehide",clearKey);
+window.addEventListener("pageshow",()=>refresh());
+setInterval(()=>{if(!document.hidden&&!busy)refresh()},10000);
+</script>
+</body>
+</html>

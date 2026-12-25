@@ -8,7 +8,17 @@ umask 077
 if ! id hf-panel >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin hf-panel
 fi
-install -d -o hf-api -g hf-panel -m 2750 /srv/hf/telemetry
+if ! id hf-staff >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin hf-staff
+fi
+getent group hf-company >/dev/null || groupadd --system hf-company
+for account in hf-api hf-panel hf-staff; do
+    usermod -aG hf-company "$account"
+done
+install -d -o root -g hf-company -m 0750 /srv/hf/company
+install -d -o hf-api -g hf-company -m 2750 /srv/hf/telemetry /srv/hf/company/usage
+install -d -o hf-panel -g hf-company -m 2750 /srv/hf/company/control
+install -d -o hf-staff -g hf-company -m 2750 /srv/hf/company/identity
 install -d -o hf-panel -g hf-panel -m 0700 /srv/hf/panel
 install -d -o root -g root -m 0755 /srv/hf/config
 touch /srv/hf/control.lock
@@ -22,8 +32,9 @@ import gateway
 admin = gateway.read_key(gateway.KEY.with_name("panel.key"))
 if any(admin == gateway.read_key(p) for p in (gateway.KEY, gateway.WORKER_KEY) if p.exists()):
     raise SystemExit("Management and inference credentials must be different")'
-systemd-analyze verify ops/hf-panel.service ops/hf-tune.service ops/hf-tune.path workers/hfworkers.slice
-for f in ops/hf-panel.service ops/hf-tune.service ops/hf-tune.path workers/hfworkers.slice; do
+units=(ops/hf-panel.service ops/hf-staff.service ops/hf-tune.service ops/hf-tune.path workers/hfworkers.slice)
+systemd-analyze verify "${units[@]}"
+for f in "${units[@]}"; do
     dst="/etc/systemd/system/${f##*/}"
     if [[ -L $dst && $(readlink -f "$dst") == "$PWD/$f" ]]; then continue; fi
     ln -s "$PWD/$f" "$dst"

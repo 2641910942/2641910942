@@ -20,7 +20,7 @@ PrivateTmp=yes
 PrivateDevices=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=-/srv/hf/telemetry
+ReadWritePaths=-/srv/hf/telemetry -/srv/hf/company/usage
 ProtectHome=yes
 InaccessiblePaths=/srv/hf/data
 

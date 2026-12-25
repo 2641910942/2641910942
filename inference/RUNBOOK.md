@@ -52,6 +52,7 @@ nvidia-smi topo -p2p w
 ├── secrets/                     API、面板、员工密钥、客户端摘要和可选 TLS 材料
 ├── config/                      生效参数、资源组设置、维护标志与结果
 ├── panel/                       管理请求和 24 小时指标库
+├── company/                     企业策略、钉钉身份库和每日用量库
 ├── telemetry/                   网关实时连接快照
 ├── workers/                     员工私有业务卷，按应用创建
 ├── docker/、containerd/         新机规划的容器存储，需在 Docker 安装时配置
@@ -78,7 +79,7 @@ sudo -u hf -H ./start-tp4.sh --check
 sudo -u hf -H ./start-tp8.sh --check
 ```
 
-如果账号已存在，先核对用户组、HOME 和目录权限，不要复用其他应用的账号。若无 render 组，先核对驱动设备的实际所属组。确保根目录和代码目录 root 持有、服务用户 hf、hf-api 和安装面板后的 hf-panel 可穿越并读取代码、不能改写代码。私有仓库使用已授权的 Git 凭据。不要在命令行嵌入 token。上面的检查要求 GPU 空闲且主机内存足够，只检查配置和空闲状态。
+如果账号已存在，先核对用户组、HOME 和目录权限，不要复用其他应用的账号。若无 render 组，先核对驱动设备的实际所属组。确保根目录和代码目录 root 持有、服务用户 hf、hf-api 和安装面板后的 hf-panel、hf-staff 可穿越并读取代码、不能改写代码。私有仓库使用已授权的 Git 凭据。不要在命令行嵌入 token。上面的检查要求 GPU 空闲且主机内存足够，只检查配置和空闲状态。
 
 ## 3. 构建并取得 1214
 
@@ -173,6 +174,8 @@ sudo -u hf -H ./start-tp8.sh --check
 ```
 
 ## 5. 服务和客户端
+
+供全公司使用时，完成下面的本机推理验收后，按[钉钉员工服务手册](COMPANY.md)配置企业内部应用、HTTPS、个人 Key 和调度。hf-staff 默认未启动，管理端口 8787 只通过 SSH 使用。
 
 ```bash
 sudo ./start-tp8.sh --start

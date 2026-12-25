@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 import stat
 import threading
 import time
@@ -34,19 +35,26 @@ def label(name):
     return name.strip()
 
 
+def account(row):
+    return row.get("account") or "key-" + row["digest"][:12]
+
+
 def validate(rows):
     if not isinstance(rows, list) or len(rows) > MAX_CLIENTS:
         raise ValueError("最多保留 128 个客户端 Key")
-    names, ids = set(), set()
+    names, ids, accounts = set(), set(), set()
     for item in rows:
-        if (not isinstance(item, dict) or item.keys() != {"name", "digest", "enabled", "expires"}
+        if (not isinstance(item, dict) or item.keys() - {"account"} != {"name", "digest", "enabled", "expires"}
+                or ("account" in item and (not isinstance(item["account"], str)
+                    or not re.fullmatch("key-[0-9a-f]{12}", item["account"])))
                 or type(item["enabled"]) is not bool or type(item["expires"]) is not int
                 or not 0 <= item["expires"] < 253402300800
                 or not isinstance(item["digest"], str) or not re.fullmatch("[0-9a-f]{64}", item["digest"])):
             raise ValueError("客户端 Key 格式错误")
         name, uid = label(item["name"]).casefold(), item["digest"][:12]
-        if name in names or uid in ids:
+        if name in names or uid in ids or account(item) in accounts:
             raise ValueError("名称或密钥重复")
+        accounts.add(account(item))
         names.add(name)
         ids.add(uid)
     return rows
@@ -96,7 +104,7 @@ def change(rows, req, secret):
     op = edit["op"]
     updated = rows.copy()
     if op == "create":
-        updated.append(dict(name=edit["name"], enabled=True))
+        updated.append(dict(name=edit["name"], enabled=True, account="key-" + secrets.token_hex(6)))
         idx = len(rows)
     else:
         idx = next((i for i, row in enumerate(rows) if row["digest"][:12] == edit["id"]), None)
@@ -104,7 +112,7 @@ def change(rows, req, secret):
             raise ValueError("客户端 Key 已变化")
     if op in ISSUE:
         days = edit["days"]
-        updated[idx] = dict(updated[idx], digest=digest(access.validate_key(secret)),
+        updated[idx] = dict(updated[idx], account=account(updated[idx]), digest=digest(access.validate_key(secret)),
                             expires=int(time.time()) + days * 86400 if days else 0)
     elif op == "revoke":
         updated.pop(idx)
@@ -165,17 +173,20 @@ class HotKeys:
             self.signature = signature
             return self.cached
 
-    def verify(self, supplied):
+    def identify(self, supplied):
         primary, rows, _ = self.current()
         if not primary or not 32 <= len(supplied) <= 128 or not supplied.isascii():
-            return False
+            return None
         if hmac.compare_digest(primary, supplied):
-            return True
+            return "primary"
         value = digest(supplied)
-        return any(hmac.compare_digest(row["digest"], value) and row["enabled"]
-                   and (not row["expires"] or time.time() < row["expires"]) for row in rows)
+        return next((account(row) for row in rows if hmac.compare_digest(row["digest"], value) and row["enabled"]
+                     and (not row["expires"] or time.time() < row["expires"])), None)
+
+    def verify(self, supplied):
+        return self.identify(supplied) is not None
 
     def snapshot(self):
         _, rows, receipt = self.current()
-        return receipt, [dict(id=r["digest"][:12], name=r["name"], enabled=r["enabled"], expires=r["expires"])
+        return receipt, [dict(id=r["digest"][:12], account=account(r), name=r["name"], enabled=r["enabled"], expires=r["expires"])
                          for r in rows]

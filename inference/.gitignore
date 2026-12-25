@@ -7,5 +7,10 @@ __pycache__/
 *.log
 *.keys.json
 clients.json
+dingtalk.json
+*.sqlite
+*.sqlite-*
+/company/
+/secrets/
 *.safetensors
 results/

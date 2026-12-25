@@ -31,7 +31,7 @@ def endpoint(base):
     host, port = match[1], int(match[2])
     if host != "127.0.0.1" and not private(host):
         raise ValueError("仅允许本机回环地址或内网 IPv4，不能使用员工网桥")
-    if not 1024 <= port <= 65535 or port in (8787, 18000, 30000, 30001, 30002):
+    if not 1024 <= port <= 65535 or port in (8787, 8788, 18000, 30000, 30001, 30002):
         raise ValueError("端口超出范围或已保留")
     return host, port
 

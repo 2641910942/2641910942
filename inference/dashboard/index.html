@@ -231,6 +231,16 @@ dialog p{margin:18px 0;line-height:1.8;color:#3b4e63;white-space:pre-line}
   .clientRow .flex{width:100%}
   #keyEditor{padding:18px}
 }
+#quota label{padding:5px 0;border-top:1px solid var(--edge)}
+#quota input{width:94px;accent-color:var(--mint)}
+#quota input[type=checkbox]{width:18px;height:18px}
+#policyErr{color:#b32943}
+#companyList{margin:12px 0}
+#companyList .meter{margin-top:6px}
+#companyList td{font-size:12px;padding:11px 8px}
+#companyList td:first-child{max-width:220px;white-space:normal;overflow-wrap:anywhere}
+#companyList td:last-child,#companyList th:last-child{position:sticky;right:0;background:#fff}
+#quotas{margin:18px 0}
 </style></head>
 <body>
 <div id="login" hidden class="card">
@@ -291,6 +301,7 @@ const $ = (id) => document.getElementById(id),
 const demo = document.documentElement.dataset.mode === "demo";
 const model = "DeepSeek-V4.1-Flash-1214";
 const paths = {
+  company: "M3 21V4h12v17M15 10h6v11H2M7 8h4M7 12h4M7 16h4",
   access: "M14 14a6 6 0 1 0-4-4L3 17v4h4v-3h3v-2zM17 7h.01",
   copy: "M8 8h12v13H8zM4 16H3V3h12v1",
   overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
@@ -327,6 +338,7 @@ const tabs = {
   gpu: "GPU 监控",
   settings: "模型参数",
   access: "API 接入",
+  company: "员工与配额",
 };
 const [mint, blue, violet, gold] = ["mint", "blue", "violet", "gold"].map((name) =>
   getComputedStyle(document.documentElement)
@@ -506,7 +518,7 @@ function simulated() {
 // Navigation, authentication and refresh
 function init() {
   Object.keys(tabs).forEach((k) =>
-    $(k == "settings" || k == "access" ? "manage" : "nav").insertAdjacentHTML(
+    $(k == "settings" || k == "access" || k == "company" ? "manage" : "nav").insertAdjacentHTML(
       "beforeend",
       '<button data-nav="' +
         k +
@@ -560,6 +572,146 @@ function init() {
   window.addEventListener("resize", () => {
     if (page == "overview" || page == "trend") paintCharts();
   });
+}
+
+// Company policies are committed independently of engine settings.
+let period = "day", report, reportSeq = 0;
+const demoRules = {base:4, burst:16, queue:16, borrow:true, priority:1, fair:true, shortK:64, age:15, rate:60, failures:5};
+const demoPeople = ["林晓 · 研发","王越 · 产品","陈晨 · 运营","报表服务","赵静 · 设计"].map((name,i) =>
+  ({account:"demo-"+i, id:"a5b97f29e" + (184+i), name, kind:i===3?"手动":"钉钉", active:true, enabled:true}));
+function demoReport() {
+  const scale = {day:1,week:4,month:12}[period];
+  const rows = demoPeople.map((person,i)=>{
+    const rule = {...demoRules,...person.custom,enabled:person.enabled};
+    rule.borrow &&= demoRules.borrow;
+    const n = (5-i)*117*scale;
+    const active = person.active ? Math.min([9,4,2,1,0][i],rule.borrow?rule.burst:rule.base) : 0;
+    return {...person,rule,live:{active,waiting:0,borrowed:Math.max(0,active-rule.base),rpm:active*7,
+        flags:active*7>=rule.rate?["高频"]:[]},
+      usage:{requests:n,input:n*3548,output:n*841,cached:n*(2450-300*i),errors:i,rejected:0,incomplete:0,missing:0}};
+  });
+  return {rows, defaults:demoRules, online:true, synced:true, start:"模拟",end:"",dropped:0};
+}
+
+async function renderCompany(first) {
+  if (first || !$("companyList")) {
+    $("content").innerHTML = `<section class="card pad">
+      <div class="wide title"><div class="flex"><h2>共享策略</h2><span id="receipt"></span></div>
+      <button class="primary" id="editDefault" disabled>调整默认配额</button></div>
+      <div class="details" id="quotas"></div><p class="note">先分配基础并发，再借用空闲槽位。降低上限不会中断生成中的请求。员工可在公司站点的 /staff/ 登录钉钉领取 Key。</p>
+      </section><section class="card pad"><div class="wide title">
+      <div class="flex"><h2>员工用量排行</h2><small id="range"></small></div>
+      <div class="actions"><input id="findPerson" type="search" placeholder="姓名或 Key 指纹" aria-label="搜索员工">
+      <select id="period" aria-label="统计周期"><option value="day">今天</option><option value="week">本周</option><option value="month">本月</option></select></div></div>
+      <div id="usageNote" class="note"></div><div id="companyList">正在获取数据…</div>
+      <p class="note">按输入与输出 Token 之和排序，缓存命中包含在输入中。近 60 秒统计按请求结束时间计算，疑似重试仅作提示。</p></section>
+      <dialog id="policyDialog"></dialog>`;
+    $("period").value = period;
+    $("period").onchange = () => {period = $("period").value; renderCompany(false)};
+    $("findPerson").oninput = () => report && paintPeople();
+  }
+  if ($("policyDialog").open) return;
+  const seq = ++reportSeq;
+  try {
+    const data = demo ? demoReport() : await request("/api/company?period="+period);
+    if (seq !== reportSeq || page !== "company" || $("policyDialog").open) return;
+    report = data;
+    const d = data.defaults;
+    $("receipt").innerHTML = demo ? badge("仅模拟",gold) : data.synced ? badge("网关已生效") :
+      badge(data.online?"等待网关确认":"网关离线",gold);
+    $("editDefault").disabled = false;
+    $("editDefault").onclick = () => editPolicy();
+    $("quotas").innerHTML = [
+      ["每把 Key · 基础 / 最大并发", d.base+" / "+(d.borrow?d.burst:d.base)],
+      ["空闲共享 · 排队上限 "+d.queue, d.borrow?"开启":"关闭"],
+      ["加权公平调度 · 权重 "+d.priority, d.fair?"开启":"关闭"],
+      ["短请求优先 · 等待 "+d.age+" 秒提级",d.shortK+"K 以内"]
+    ].map(([label,val])=>`<div><small>${label}</small><strong>${val}</strong></div>`).join("");
+    $("range").textContent = demo?"模拟":data.start + " 至 " + data.end;
+    paintPeople();
+  } catch (e) {
+    if (seq !== reportSeq || page !== "company") return;
+    $("receipt").innerHTML = badge("数据未更新",gold);
+    $("editDefault").disabled = true;
+    $("companyList").textContent = e.message;
+    $("usageNote").textContent = "";
+    report = null;
+  }
+}
+
+function paintPeople() {
+  const term = $("findPerson").value.trim().toLowerCase();
+  const total = r => r.usage.input + r.usage.output;
+  const rows = report.rows.filter(r => (r.name+" "+r.id).toLowerCase().includes(term));
+  const sum = field => rows.reduce((s,r) => s+r.usage[field],0);
+  $("usageNote").innerHTML = `${rows.length} 个账户 · ${fmt(sum("requests"))} 请求 · ${fmt(sum("input")+sum("output"))} Token · 缺少用量回执 ${sum("missing")} 次
+    ${report.dropped?badge("网关写入失败 "+fmt(report.dropped)+" 次",gold):""}`;
+  $("companyList").innerHTML = rows.length ? table(
+    ["员工 / Key 指纹","基础 / 上限","运行 / 借用 / 排队","请求 / 近 60 秒","输入 / 输出 Token","命中 / 命中率","失败 / 429 / 中断","状态","管理"],
+    rows.map((r,i)=>{
+      const u=r.usage, l=r.live, rule=r.rule;
+      const status = !rule.enabled?"已停用":!r.id?"未领取":r.active?"正常":"失效";
+      return `<tr><td><b>${esc(r.name)}</b><br><small>${esc(r.kind)} · ${esc(r.id||"—")}</small></td>
+        <td>${rule.base} / ${rule.borrow?rule.burst:rule.base}<br><small>${r.custom?"独立":"默认"} · 权重 ${rule.priority}</small></td>
+        <td>${report.online?[l.active||0,l.borrowed||0,l.waiting||0].join(" / "):"—"}</td>
+        <td>${fmt(u.requests)} / ${report.online?l.rpm||0:"—"}</td>
+        <td>${fmt(u.input)} / ${fmt(u.output)}${meter(100*total(r)/Math.max(total(rows[0]),1),blue)}</td>
+        <td>${fmt(u.cached)} / ${u.input?fmt(100*u.cached/u.input,1)+"%":"—"}</td>
+        <td>${u.errors} / ${u.rejected} / ${u.incomplete}${u.missing?"<br>缺回执 "+u.missing:""}</td>
+        <td>${badge(status,r.active?mint:gold)}${(l.flags||[]).map(f=>"<br>"+badge(esc(f),gold)).join("")}</td>
+        <td>${r.kind==="历史"?"—":`<button data-person="${i}">设置</button>`}</td></tr>`;
+    })) : '<p class="note">暂无匹配账户。员工首次登录钉钉后自动加入。</p>';
+  q("[data-person]").forEach(b=>b.onclick=()=>editPolicy(rows[Number(b.dataset.person)]));
+}
+
+function editPolicy(row) {
+  const dialog=$("policyDialog");
+  const values = row ? row.custom || report.defaults : report.defaults;
+  const fields = [["base","基础并发",1,64],["burst","含借用的总上限",1,64],["queue","排队上限",0,128],
+    ["priority","公平权重",1,5],["borrow", row?"允许借用空闲并发":"全局空闲共享"]];
+  if (!row) fields.push(["fair","加权公平调度"],["shortK","短请求阈值（K）",1,1024],
+    ["age","等待提级（秒）",1,120],["rate","每分钟高频提醒",1,10000],["failures","每分钟错误或重复提醒",1,1000]);
+  dialog.innerHTML = `<form id="quota"><h2>${row?esc(row.name):"默认配额与调度"}</h2>
+    <p class="note">权重越大，排队时获得的轮次越多。全局共享关闭时，所有 Key 均遵守基础并发。${row?"保存后此账户使用独立配额。":""}</p>
+    ${fields.map(([id,label,min,max])=>`<label class="wide">${label}<input name="${id}" ${min==null?
+      'type="checkbox" '+(values[id]?"checked":""):`type="number" required min="${min}" max="${max}" value="${values[id]}"`}></label>`).join("")}
+    <p id="policyErr" role="alert"></p>
+    <div class="actions">${row?.custom?'<button type="button" data-op="reset">恢复默认</button>':""}
+    ${row?.kind==="钉钉" ? (row.rule.enabled?'<button type="button" data-op="disable">停用并撤销</button>':'<button type="button" data-op="enable">启用</button>'):""}
+    <button type="button" id="closeQuota">取消</button><button class="primary">保存</button></div></form>`;
+  $("closeQuota").onclick=()=>dialog.close();
+  const revision=report.revision;
+  async function save(op) {
+    if(op==="disable" && !confirm("立即停用该账户？重新启用后必须领取新 Key。")) return;
+    const rule = {};
+    for(const [id] of fields){
+      const el=$("quota").elements.namedItem(id);
+      rule[id]=el.type==="checkbox"?el.checked:el.valueAsNumber;
+    }
+    if(op==="save" && rule.base>rule.burst){
+      $("policyErr").textContent="含借用的总上限不能小于基础并发"; return;
+    }
+    dialog.querySelectorAll("button").forEach(b=>b.disabled=true);
+    try {
+      if(demo){
+        if(!row) Object.assign(demoRules,rule);
+        else {
+          const p=demoPeople.find(r=>r.account===row.account);
+          if(op==="save") p.custom=rule;
+          if(op==="reset") delete p.custom;
+          if(op==="disable" || op==="enable"){p.enabled=op==="enable";p.active=false}
+        }
+      } else await request("/api/company",{method:"POST",body:JSON.stringify({op,rule,revision,account:row?.account||""})});
+      dialog.close();
+      if(page==="company") renderCompany(false);
+    } catch(e) {
+      dialog.querySelector("#policyErr").textContent=e.message;
+      dialog.querySelectorAll("button").forEach(b=>b.disabled=false);
+    }
+  }
+  $("quota").onsubmit=e=>{e.preventDefault();save("save")};
+  dialog.querySelectorAll("[data-op]").forEach(b=>b.onclick=()=>save(b.dataset.op));
+  dialog.showModal();
 }
 
 function go(k) {
@@ -683,6 +835,7 @@ function render(first) {
   else if (j.status === "failed") alertText(j.message, "failed");
   else if (d.stale || !d.online) alertText("等待网关或引擎指标，缺失数据用 — 显示。");
   else alertText(j.time > d.time - 45 ? j.message : "", j.status);
+  if (page === "company") return renderCompany(first);
   if (page === "access") {
     if (first || !$("accessPage") || (!d.pending && d.access && (!initialAccess || awaitingAccess))) {
       awaitingAccess = false;
@@ -1502,7 +1655,7 @@ function accessError({ base, client, secret, lan }) {
     !ip.startsWith("172.30.121.") &&
     ip.split(".").every((n) => Number(n) <= 255 && String(Number(n)) === n);
   if (!match || !validHost) return "请输入本机回环或内网 IPv4 地址，保留 http:// 和 /v1。";
-  if (port < 1024 || port > 65535 || [8787, 18000, 30000, 30001, 30002].includes(port))
+  if (port < 1024 || port > 65535 || [8787, 8788, 18000, 30000, 30001, 30002].includes(port))
     return "该端口不可用或已保留。";
   if (client) {
     const url = client.match(/^https:\/\/([a-z\d.-]+)(?::([1-9]\d{0,4}))?\/v1$/i);

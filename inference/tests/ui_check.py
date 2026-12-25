@@ -16,7 +16,10 @@ from playwright.sync_api import expect, sync_playwright
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import panel
 import settings as s
+import staff
 from test_access import AccessFlow, control, free_base, probe, access
+from test_company import office_at
+from test_staff import Provider
 
 
 @contextmanager
@@ -109,7 +112,7 @@ def demo(page):
         page.click("#testAccess")
         assert "模拟测试" in page.inner_text("#lastCheck")
         page.set_viewport_size({"width": 390, "height": 844})
-        for tab in ("overview", "trend", "users", "gpu", "settings", "access"):
+        for tab in ("overview", "trend", "users", "gpu", "settings", "company", "access"):
             page.click(f'nav [data-nav="{tab}"]')
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), tab
         page.click("#addKey")
@@ -128,7 +131,10 @@ def admin(page, tmp):
         with patch.object(panel, "host", return_value=dict(total=1536, workers=10, free=240)), \
                 patch.object(panel, "metrics", return_value=fake_metrics), patch.object(panel, "gpus", return_value=[]):
             collector.sample()
-        with live(panel.server(collector, token, 0)) as url:
+        office = office_at(tmp/"company")
+        who = office.login("corp", "member", "staff", "员工 <运营>")
+        office.record(who, 200, False, (999, 456, 300))
+        with live(panel.server(collector, token, 0, office=office)) as url:
             page.goto(url)
             page.click("#tryDemo")
             assert "模拟数据" in page.inner_text("#status")
@@ -151,6 +157,59 @@ def admin(page, tmp):
                 page.click("#apply")
             assert response.value.status == 202
             assert s.read_json(s.JOB)["config"]["tp8"]["cache"] == 960
+            page.click('nav [data-nav="company"]')
+            expect(page.locator("#companyList")).to_contain_text("员工 <运营>")
+            page.select_option("#period", "week")
+            expect(page.locator("#usageNote")).to_contain_text("1,455")
+            page.click("#editDefault")
+            page.fill('[name="base"]', "6")
+            with page.expect_response(url+"/api/company") as resp:
+                page.click("#quota .primary")
+            assert resp.value.status == 200
+            expect(page.locator("#quotas")).to_contain_text("6 / 16")
+            page.click("[data-person]")
+            page.uncheck('[name="borrow"]')
+            page.fill('[name="base"]', "3")
+            page.click("#quota .primary")
+            expect(page.locator("#companyList")).to_contain_text("3 / 3")
+            assert office.policy()["people"][who]["rule"]["base"] == 3
+            page.click("[data-person]")
+            page.click('[data-op="reset"]')
+            expect(page.locator("#companyList")).to_contain_text("6 / 16")
+
+
+def employee(page, tmp):
+    db = office_at(tmp/"portal")
+    provider = Provider()
+    other = db.login("example", "other", "b", "Other Employee")
+    db.record(other, 200, False, (20202, 1010, 1))
+    with (live(staff.server(db, provider, 0)) as url, patch.object(access, "FILE", tmp/"alias.json"),
+          patch.object(s, "LIVE", tmp/"staff-live.json")):
+        provider.origin = url  # mock the provider's redirect, including the real state cookie
+        page.goto(url+"/staff/")
+        page.click("#login a")
+        expect(page.locator("#name")).to_contain_text("员工 test")
+        page.click("#claim")
+        expect(page.locator("#secret")).to_contain_text("sk-dd-")
+        key = page.inner_text("#secret")
+        who = db.authenticate(key)
+        assert who and who != other
+        db.record(who, 200, False, (7312, 500, 4200))
+        expect(page.locator("#claim")).to_contain_text("更换")
+        page.click("#dismiss")
+        assert key not in page.content()
+        page.click('[data-period="month"]')
+        expect(page.locator("#stats")).to_contain_text("7,312")
+        assert "Other Employee" not in page.content()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.set_viewport_size({"width": 1512, "height": 1080})
+        page.once("dialog", lambda dlg: dlg.accept())
+        page.click("#claim")
+        expect(page.locator("#secret")).to_contain_text("sk-dd-")
+        assert db.authenticate(key) is None
+        expect(page.locator("#claim")).to_be_enabled()
+        page.click("#logout")
+        expect(page.locator("#login a")).to_be_visible()
 
 
 def gateway_ui(page):
@@ -271,6 +330,7 @@ if __name__ == "__main__":
         page.on("pageerror", lambda e: errors.append(str(e)))
         demo(page)
         admin(page, Path(directory))
+        employee(page, Path(directory))
         gateway_ui(page)
         browser.close()
         assert not errors, errors

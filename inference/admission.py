@@ -1,10 +1,12 @@
 """Bounded admission for the 1214 gateway. No request bodies or credentials in telemetry."""
+from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 import threading
 import time
 
+import company
 import engine_metrics
 import settings
 
@@ -41,6 +43,7 @@ class Ticket:
     entered: float = 0
     started: float = 0
     probe: bool = False
+    account: str = ""
 
 
 class Admission:
@@ -58,23 +61,48 @@ class Admission:
         self.waiting = []
         self.buffered = self.readers = 0
         self.rejected = self.expired = self.cancelled = 0
+        self.policy = company.initial()
+        self.turns = {}
+        self.reading = Counter()
+
+    def configure(self, policy):
+        with self.condition:
+            if policy["revision"] != self.policy["revision"]:
+                self.policy = policy
+                self.condition.notify_all()
+
+    def activity(self):
+        with self.condition:
+            active = Counter(t.account for t in self.running if t.account)
+            waiting = Counter(t.account for t in self.waiting if t.account)
+            return self.policy, active, waiting
 
     @contextmanager
-    def request(self, worker, size, disconnected):
+    def request(self, worker, size, disconnected, account=""):
         # Include uploads in these limits, before decoding or holding a large JSON document.
         with self.condition:
+            if account:
+                rule = company.effective(self.policy, account)
+                cap = rule["burst"] if rule["borrow"] else rule["base"]
+                if self.reading[account] >= cap + rule["queue"]:
+                    self.rejected += 1
+                    raise Rejected(429, "account capacity reached")
             if self.buffered + size > MAX_BUFFERED or self.readers >= self.limit + self.queue_limit:
                 self.rejected += 1
                 raise Rejected(429, "gateway capacity reached")
             self.buffered += size
             self.readers += 1
-        ticket = Ticket(worker, size, disconnected)
+            self.reading[account] += 1
+        ticket = Ticket(worker, size, disconnected, account=account)
         try:
             yield ticket
         finally:
             with self.condition:
                 self.buffered -= size
                 self.readers -= 1
+                self.reading[account] -= 1
+                if not self.reading[account]:
+                    del self.reading[account]
                 self.running.pop(ticket, None)
                 self.condition.notify_all()
 
@@ -130,16 +158,32 @@ class Admission:
             return ()
         pools = self._pools(now)
         workers_full = sum(t.worker for t in self.running) >= self.workers
-        # Interactive requests take precedence for 15 s. Within a class the oldest
-        # request that fits wins. An employee at its quota cannot block the main API.
-        for t in sorted(self.waiting, key=lambda x: x.worker and now - x.entered < PRIORITY_SECONDS):
+        counts = Counter(t.account for t in self.running)
+        cfg = self.policy["defaults"]
+        best, winner = None, None
+        for t in self.waiting:
             if workers_full and t.worker:
                 continue
+            borrowing = False
+            if t.account:
+                rule = company.effective(self.policy, t.account)
+                borrowing = counts[t.account] >= rule["base"]
+                if not rule["enabled"] or (borrowing and not rule["borrow"]) or counts[t.account] >= rule["burst"]:
+                    continue
             ports = tuple(p for p in t.ports if pools[p]["active"] < pools[p]["slots"]
                           and pools[p]["available"] >= t.tokens)
-            if ports:
-                return ports if t is candidate else ()
-        return ()
+            if not ports:
+                continue
+            # Exhaust eligible base shares before lending. Within each share, age
+            # bounds short-job preference and weighted turns rotate between keys.
+            elapsed = now - t.entered
+            aged = elapsed >= cfg["age"]
+            turn = self.turns.get(t.account, 0) if cfg["fair"] else 0
+            score = (t.worker and elapsed < PRIORITY_SECONDS, borrowing, not aged,
+                     turn, not aged and t.tokens > cfg["shortK"] * 1024, t.entered)
+            if best is None or score < best:
+                best, winner = score, (t, ports)
+        return winner[1] if winner and winner[0] is candidate else ()
 
     def acquire(self, ticket, payload, ports, choose):
         with self.condition:
@@ -149,10 +193,15 @@ class Admission:
             ticket.tokens = estimate(payload, ticket.size)
             ticket.entered = ticket.entered or time.monotonic()
             deadline = ticket.entered + self.wait[ticket.worker]
+            if ticket.account and ticket.account not in self.turns:
+                self.turns[ticket.account] = min(self.turns.values(), default=0)
             self.waiting.append(ticket)
             try:
                 while True:
                     now = time.monotonic()
+                    rule = company.effective(self.policy, ticket.account)
+                    if not rule["enabled"]:
+                        raise Rejected(401, "account disabled")
                     if not ticket.probe and settings.DRAIN.exists():
                         raise Rejected(503, "model maintenance")
                     if ticket.disconnected():
@@ -168,13 +217,20 @@ class Admission:
                             raise Rejected(503, "no eligible backend")
                         ticket.started = time.monotonic()
                         self.running[ticket] = lease.port
+                        if ticket.account:
+                            self.turns[ticket.account] += 1 / rule["priority"]
+                        self.condition.notify_all()
                         return lease
-                    if len(self.waiting) > self.queue_limit:
+                    over = ticket.account and sum(t.account == ticket.account for t in self.waiting) > rule["queue"]
+                    if len(self.waiting) > self.queue_limit or over:
                         self.rejected += 1
                         raise Rejected(429, "gateway queue full")
                     self.condition.wait(timeout=min(0.25, deadline - now))
             finally:
                 self.waiting.remove(ticket)
+                if ticket.account and not any(t.account == ticket.account for t in self.waiting):
+                    self.turns.pop(ticket.account, None)
+                self.condition.notify_all()
 
     def snapshot(self):
         with self.condition:

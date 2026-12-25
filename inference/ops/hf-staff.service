@@ -1,0 +1,26 @@
+[Unit]
+Description=Employee API keys and personal usage via DingTalk
+RequiresMountsFor=/srv/hf
+After=network-online.target
+
+[Service]
+User=hf-staff
+Group=hf-staff
+WorkingDirectory=/srv/hf/app/inference
+LoadCredential=dingtalk.json:/srv/hf/secrets/dingtalk.json
+ExecStart=/usr/bin/python3 -Bu staff.py
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/hf/company/identity
+InaccessiblePaths=/srv/hf/data /srv/hf/secrets /srv/hf/panel
+Restart=on-failure
+RestartSec=10
+TasksMax=128
+MemoryMax=512M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

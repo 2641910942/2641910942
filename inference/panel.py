@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 import access
 import client_keys
+import company
 from engine_metrics import metrics
 import settings as s
 from settings import GIB, PORTS, host
@@ -132,7 +133,7 @@ class Collector:
                     pending=age is not None, pendingAge=age, stale=now - self.latest.get("time", 0) > 15)
 
 
-def server(collector, key, port=8787):
+def server(collector, key, port=8787, *, office=None):
     if not re.fullmatch("[0-9a-f]{64}", key):
         raise ValueError("A separate management key is required")
     submitting = threading.Lock()
@@ -195,6 +196,13 @@ def server(collector, key, port=8787):
                 return self.reply(page, html=True)
             if not self.authorized():
                 return self.reply({"error": "需要独立管理密钥"}, 401)
+            if url.path == "/api/company":
+                if not office:
+                    return self.reply({"error": "请先安装企业管理服务"}, 503)
+                try:
+                    return self.reply(office.report(s.live_gateway(), url.query.removeprefix("period=")))
+                except (OSError, sqlite3.Error, KeyError, ValueError, TypeError):
+                    return self.reply({"error": "无法读取员工用量或调度策略"}, 503)
             if url.path != "/api/state":
                 return self.reply({}, 404)
             self.reply(collector.view({"span=3600": 3600, "span=86400": 86400}.get(url.query, 300)))
@@ -202,7 +210,7 @@ def server(collector, key, port=8787):
         def do_POST(self):
             if not self.authorized():
                 return self.reply({}, 401)
-            if self.path not in ("/api/apply", "/api/access") or self.headers.get("Content-Type") != "application/json":
+            if self.path not in ("/api/apply", "/api/access", "/api/company") or self.headers.get("Content-Type") != "application/json":
                 return self.reply({}, 400)
             try:
                 lengths = self.headers.get_all("Content-Length", [])
@@ -213,6 +221,10 @@ def server(collector, key, port=8787):
                     raise ValueError("无效请求")
                 req = json.loads(self.rfile.read(length))
                 with submitting:
+                    if self.path == "/api/company":
+                        if not office:
+                            return self.reply({"error": "请先安装企业管理服务"}, 503)
+                        return self.reply({"revision": office.edit(req, s.live_gateway())})
                     # Credential edits only depend on the live gateway. access_job
                     # also checks its fresh receipt, mode and configuration revision.
                     hot = self.path == "/api/access" and (
@@ -243,7 +255,7 @@ def server(collector, key, port=8787):
                 self.reply({"error": "无效的请求参数"}, 400)
             except ValueError as exc:
                 self.reply({"error": str(exc)}, 400)
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, sqlite3.Error, subprocess.SubprocessError):
                 self.reply({"error": "主机无法核对网卡或提交变更，请检查面板服务"}, 503)
 
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -252,6 +264,6 @@ def server(collector, key, port=8787):
 if __name__ == "__main__":
     admin = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "panel.key").read_text().strip()
     collector = Collector(s.QUEUE / "history.sqlite")
-    with server(collector, admin) as httpd:
+    with server(collector, admin, office=company.installed()) as httpd:
         threading.Thread(target=collector.run, daemon=True).start()
         httpd.serve_forever()
