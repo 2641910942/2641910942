@@ -38,6 +38,30 @@ def read_key(path=KEY):
     return value
 
 
+def proxy_key():
+    path = KEY.with_name("proxy.conf")
+    if not path.exists():
+        return None
+    match = re.fullmatch(r"proxy_set_header X-HF-Proxy ([a-f0-9]{64});", path.read_text().strip())
+    if not match or path.stat().st_mode & 0o027:
+        raise ValueError("Invalid trusted proxy configuration")
+    return match[1]
+
+
+def client_ip(peer, headers, token):
+    if not token or peer != "127.0.0.1":
+        return None
+    proofs = headers.get_all("X-HF-Proxy", [])
+    addresses = headers.get_all("X-HF-Client-IP", [])
+    if (len(proofs) != 1 or len(addresses) != 1 or not proofs[0].isascii()
+            or not hmac.compare_digest(proofs[0], token)):
+        return None
+    try:
+        return str(ipaddress.ip_address(addresses[0])) if "%" not in addresses[0] else None
+    except ValueError:
+        return None
+
+
 class LocalGateway(upstream.StreamingRouterHTTPServer):
     def verify_request(self, request, client_address):
         peer = client_address[0]
@@ -50,7 +74,7 @@ def gate_options(mode, cfg):
 
 
 def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="127.0.0.1",
-           binding=None, office=None, worker_key=None, worker_limit=WORKER_LIMIT, queue_limit=settings.DEFAULT["queueLimit"],
+           binding=None, office=None, proxy_token=None, worker_key=None, worker_limit=WORKER_LIMIT, queue_limit=settings.DEFAULT["queueLimit"],
            api_wait=settings.DEFAULT["apiWait"], worker_wait=settings.DEFAULT["workerWait"]):
     if not key:
         raise ValueError("Missing API key")
@@ -142,14 +166,15 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
             self.incomplete = False
             self.signature = None
             self.meter = Meter() if monitor and self.account else None
-            traffic.change(ip, "start", self.worker)
+            client = client_ip(ip, self.headers, proxy_token)
+            traffic.change(ip, "start", self.worker, client=client)
             try:
                 return self._admit(size)
             finally:
                 if self.meter:
                     monitor.finish(self.account, self.status_code, self.incomplete, self.meter, self.signature)
                 traffic.change(ip, "end", self.worker, self.status_code, time.monotonic() - start,
-                               incomplete=self.incomplete)
+                               incomplete=self.incomplete, client=client)
 
         def _maintenance_probe(self):
             nonce = self.headers.get("X-HF-Probe", "")
@@ -192,7 +217,7 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
                         return router.acquire(self.path, payload, healthy_ports=eligible, raw_len=size,
                                               headers=self.headers)
 
-                    lease = gate.acquire(ticket, payload, target["ports"], choose)
+                    lease = gate.acquire(ticket, payload, target["ports"], choose, probe=probe)
                     try:
                         self._forward(lease, self.meter.prepare(body, payload) if self.meter else body)
                     finally:
@@ -294,7 +319,7 @@ if __name__ == "__main__":
     binding, key, cfg = access.load(), read_key(), settings.load()
     host, port = access.check_local(binding["base"])
     with server(PORTS[mode], key, listen=port, host=host, binding=binding, office=company.installed(), worker_key=workers,
-                **gate_options(mode, cfg)) as api:
+                proxy_token=proxy_key(), **gate_options(mode, cfg)) as api:
         api.traffic.jobs = cfg["jobs"]
         stop = threading.Event()
         threading.Thread(target=api.traffic.gate.monitor, args=(stop,), daemon=True).start()

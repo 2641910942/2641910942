@@ -96,6 +96,50 @@ class Staff(unittest.TestCase):
         self.assertEqual(call(self.port, "/staff/logout", data={}, headers=headers)[0], 200)
         self.assertEqual(call(self.port, "/staff/me", headers=headers)[0], 401)
 
+    def test_callback_inactive_revokes_key_and_old_session_even_after_return(self):
+        headers = self.login()
+        key = json.loads(call(self.port, "/staff/claim", data={"previous": ""}, headers=headers)[1])["key"]
+        who = self.db.authenticate(key)
+        provider = dingtalk.DingTalk(dict(origin=ORIGIN, clientId="app", clientSecret="test", corpId="example"))
+        with patch.object(Provider, "exchange", side_effect=provider.exchange):
+            callback, cookies = self.begin()
+            with patch("admin.dingtalk.request", side_effect=TimeoutError):
+                self.assertIn("error=login", call(self.port, callback, headers=cookies)[2]["Location"])
+            self.assertEqual(self.db.authenticate(key), who)
+            callback, cookies = self.begin()
+            replies = [dict(accessToken="user"), dict(unionId="union-test"),
+                       dict(accessToken="app", expireIn=7200), dict(userid="test", contact_type=0),
+                       dict(active=False, name="staff", userid="test", unionid="union-test")]
+            with patch("admin.dingtalk.request", side_effect=replies):
+                self.assertIn("error=member", call(self.port, callback, headers=cookies)[2]["Location"])
+        self.assertIsNone(self.db.authenticate(key))
+        self.login()
+        self.assertEqual(call(self.port, "/staff/claim", data={"previous": ""}, headers=headers)[0], 409)
+        self.assertEqual(call(self.port, "/staff/me", headers=headers)[0], 401)
+        self.assertIsNone(self.db.authenticate(key))
+
+    def test_confirmed_absent_directory_user_is_scoped_to_verified_union(self):
+        provider = dingtalk.DingTalk(dict(origin=ORIGIN, clientId="app", clientSecret="test", corpId="example"))
+        other = self.db.login("example", "different", "other", "other")
+        other_key = self.db.claim(other, "")
+        headers = self.login()
+        key = json.loads(call(self.port, "/staff/claim", data={"previous": ""}, headers=headers)[1])["key"]
+        callback, cookies = self.begin()
+        with (patch.object(Provider, "exchange", side_effect=provider.exchange),
+              patch("admin.dingtalk.request", side_effect=[dict(accessToken="user"), dict(unionId="union-test"),
+                                                          dict(accessToken="app", expireIn=7200), dingtalk.Denied()])):
+            self.assertIn("error=member", call(self.port, callback, headers=cookies)[2]["Location"])
+        self.assertIsNone(self.db.authenticate(key))
+        self.assertEqual(self.db.authenticate(other_key), other)
+
+    def test_stale_or_unrelated_denial_does_not_revoke_newer_login(self):
+        started = time.time_ns()
+        who = self.db.login("example", "union-test", "test", "staff")
+        key = self.db.claim(who, "")
+        self.db.deactivate("example", "union-test", "test", started)
+        self.db.deactivate("example", "union-test", "other", time.time_ns())
+        self.assertEqual(self.db.authenticate(key), who)
+
     def test_simultaneous_claim(self):
         headers = self.login()
         with ThreadPoolExecutor(2) as pool:

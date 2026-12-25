@@ -16,18 +16,19 @@ class Traffic:
         self.jobs = None
         self.monitor = None
 
-    def change(self, peer, event, worker=None, code=0, duration=0, *, incomplete=False):
+    def change(self, peer, event, worker=None, code=0, duration=0, *, incomplete=False, client=None):
         now = time.time()
+        key = (peer, client)
         with self.lock:
-            if peer not in self.rows:
+            if key not in self.rows:
                 if len(self.rows) >= 512:
-                    old = next((p for p, r in self.rows.items() if not r["tcp"]), None)
+                    old = next((p for p, r in self.rows.items() if not r["tcp"] and not r["active"]), None)
                     if old is not None:
                         self.rows.pop(old)
-                self.rows[peer] = dict(ip=peer, tcp=0, active=0, requests=0, errors=0, incomplete=0,
+                self.rows[key] = dict(ip=peer, client=client, tcp=0, active=0, requests=0, errors=0, incomplete=0,
                                        workers=0, last=now, kind="连接", latency=None)
-            self.rows.move_to_end(peer)
-            row = self.rows[peer]
+            self.rows.move_to_end(key)
+            row = self.rows[key]
             row["last"] = now
             if event in ("open", "close"):
                 row["tcp"] += 1 if event == "open" else -1

@@ -57,6 +57,7 @@ class Admission:
         self.wait = (api_wait, worker_wait)
         self.condition = threading.Condition()
         self.samples = {}
+        self.healthy = self.ports
         self.running = {}  # ticket -> engine port
         self.waiting = []
         self.buffered = self.readers = 0
@@ -170,7 +171,7 @@ class Admission:
                 borrowing = counts[t.account] >= rule["base"]
                 if not rule["enabled"] or (borrowing and not rule["borrow"]) or counts[t.account] >= rule["burst"]:
                     continue
-            ports = tuple(p for p in t.ports if pools[p]["active"] < pools[p]["slots"]
+            ports = tuple(p for p in t.ports if p in self.healthy and pools[p]["active"] < pools[p]["slots"]
                           and pools[p]["available"] >= t.tokens)
             if not ports:
                 continue
@@ -185,9 +186,13 @@ class Admission:
                 best, winner = score, (t, ports)
         return winner[1] if winner and winner[0] is candidate else ()
 
-    def acquire(self, ticket, payload, ports, choose):
+    def acquire(self, ticket, payload, ports, choose, *, probe=None):
         with self.condition:
-            ticket.ports = tuple(p for p in ports if p in self.ports)
+            if probe is not None:
+                self.healthy = tuple(ports)
+                ticket.ports = self.ports
+            else:
+                ticket.ports = tuple(p for p in ports if p in self.ports)
             if not ticket.ports:
                 raise Rejected(503, "no healthy backend")
             ticket.tokens = estimate(payload, ticket.size)
@@ -210,6 +215,8 @@ class Admission:
                     if now >= deadline:
                         self.expired += 1
                         raise Rejected(429, "gateway queue timeout")
+                    if not self.healthy:
+                        raise Rejected(503, "no healthy backend")
                     eligible = self._eligible(ticket, now)
                     if eligible:
                         lease = choose(eligible)
@@ -226,6 +233,18 @@ class Admission:
                         self.rejected += 1
                         raise Rejected(429, "gateway queue full")
                     self.condition.wait(timeout=min(0.25, deadline - now))
+                    if probe is not None:
+                        # ModelProbe caches/coalesces probes. Never block completions
+                        # on network I/O. All waiters share the latest live set.
+                        self.condition.release()
+                        try:
+                            live = probe.detect()
+                        finally:
+                            self.condition.acquire()
+                        healthy = tuple(live["ports"]) if live["online"] else ()
+                        if self.healthy != healthy:
+                            self.healthy = healthy
+                            self.condition.notify_all()
             finally:
                 self.waiting.remove(ticket)
                 if ticket.account and not any(t.account == ticket.account for t in self.waiting):

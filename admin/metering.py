@@ -74,7 +74,12 @@ class Monitor:
         self.events = {}
         self.dropped = 0
         office.init_usage()
-        self.refresh()
+        try:
+            self.refresh()
+        except (KeyError, TypeError, ValueError, OSError):
+            # The primary management probe stays available. Managed requests
+            # must successfully refresh the policy on every authentication.
+            print("Company policy unavailable, managed access suspended", flush=True)
 
     def refresh(self):
         # Concurrent authentication and telemetry must not reapply an older revision.

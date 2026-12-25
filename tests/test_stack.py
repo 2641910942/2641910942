@@ -1,4 +1,5 @@
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, redirect_stdout
+from io import StringIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
@@ -94,6 +95,38 @@ class Planning(unittest.TestCase):
                      cards().replace("85500", "N/A")):
             with self.assertRaises(ValueError):
                 group(data)
+
+    def test_panel_and_startup_share_socket_limits(self):
+        for ram, free, cache, ok in [(32, 755, 384, False), (48, 768, 384, False),
+                                     (32, 755, 352, True), (32, 768, 384, True)]:
+            cfg = dict(settings.DEFAULT, ram=ram, tp4=dict(settings.DEFAULT["tp4"], cache=cache))
+            nodes = [(768, free), (768, 768)]
+            mem = dict(total=1536, nodes=nodes, resident=0)
+            if ok:
+                settings.check_host("tp4", cfg, mem)
+                rt.plan("tp4", group(cards()), nodes, cfg)
+            else:
+                with self.assertRaises(ValueError):
+                    settings.check_host("tp4", cfg, mem)
+                with self.assertRaises(ValueError):
+                    rt.plan("tp4", group(cards()), nodes, cfg)
+        with self.assertRaises(ValueError):
+            settings.check_host("tp8", settings.DEFAULT, dict(total=1536, nodes=[]))
+
+    def test_only_credit_resident_engine_pages_per_socket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for i in range(2):
+                node = folder / f"node{i}"
+                node.mkdir()
+                (node / "meminfo").write_text("MemTotal: 805306368 kB\nMemFree: 104857600 kB\n"
+                                              "FilePages: 2097152 kB\nShmem: 1048576 kB\n")
+            group_path = folder / "system-test.slice/hf-engine@tp8.service"
+            group_path.mkdir(parents=True)
+            (group_path / "memory.numa_stat").write_text(
+                f"anon N0={rt.GIB} N1=0\nfile N0={rt.GIB} N1=0\nshmem N0=0 N1={2*rt.GIB}\n")
+            self.assertEqual(settings.restart_memory("tp8", folder, folder), [(768, 102), (768, 103)])
+            self.assertEqual(settings.restart_memory("tp4", folder, folder), [(768, 101), (768, 101)])
 
     def test_budget_and_placement(self):
         with self.assertRaises(ValueError):
@@ -244,7 +277,69 @@ class API(unittest.TestCase):
                 self.assertEqual(probe.get(api.server_port, "/v1/models", KEY)[0], 503)
 
 
+class Benchmark(unittest.TestCase):
+    def test_mixed_and_all_failed_batches_preserve_report_then_stop(self):
+        ok = dict(generated=3, prompt_tokens=42, ttft_s=0.3)
+        for replies in ([ok, probe.ProbeFailure("http_429"), TimeoutError(), ok],
+                        [ConnectionResetError(), dict(ok, generated=None)]):
+            output = StringIO()
+            with (patch.object(probe, "sample_load", return_value={}), patch.object(probe, "chat", side_effect=replies),
+                  redirect_stdout(output), self.assertRaises(SystemExit)):
+                probe.batch("tp8", KEY, len(replies), "private text", "sample", "first")
+            report = json.loads(output.getvalue())
+            self.assertEqual(report["failed"], 2)
+            self.assertEqual(report["successful"], len(replies)-2)
+            self.assertEqual(len(report["rows"]), len(replies)-2)
+            self.assertNotIn(KEY, output.getvalue())
+            self.assertNotIn("private text", output.getvalue())
+            if len(replies) == 4:
+                self.assertEqual(report["p95_ttft_s"], 0.3)
+                self.assertEqual(report["failures"], {"http_429": 1, "timeout": 1})
+            else:
+                self.assertIsNone(report["p95_ttft_s"])
+                self.assertEqual(report["failures"], {"incomplete": 1, "missing_usage": 1})
+
+
 class WeightChecks(unittest.TestCase):
+    def test_local_import_no_second_copy_or_implicit_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "models" / rt.MODEL
+            source.mkdir(parents=True)
+            (source / "config.json").write_text('{"architectures":["DeepseekV41ForCausalLM"]}')
+            (source / "model.safetensors.index.json").write_text('{"weight_map":{"a":"a.safetensors"}}')
+            shard = source / "a.safetensors"
+            shard.write_bytes(b"sample")
+            files = {p.name: dict(size=p.stat().st_size, lfs=True, digest=prepare.sha(p)) for p in source.iterdir()}
+            manifest = dict(repo=prepare.REPO, revision=rt.REVISION, files=files)
+            trusted = root / "trusted.json"
+            cache = root / "hub"
+            target = cache / ("models--" + prepare.REPO.replace("/", "--")) / "snapshots" / rt.REVISION
+            with (patch.multiple(prepare, ROOT=root, HUB=cache),
+                  patch.object(prepare, "official_manifest", return_value=manifest) as lookup):
+                with self.assertRaisesRegex(ValueError, "import-dir"):
+                    prepare.download()
+                trusted.write_text(json.dumps(dict(manifest, revision="main")))
+                with self.assertRaisesRegex(ValueError, "identity"):
+                    prepare.download(True, source, trusted)
+                trusted.write_text(json.dumps(manifest))
+                shard.unlink()
+                with self.assertRaisesRegex(ValueError, "shards"):
+                    prepare.download(True, source, trusted)
+                shard.write_bytes(b"broken")
+                with self.assertRaisesRegex(ValueError, "digest"):
+                    prepare.download(True, source, trusted)
+                self.assertFalse(target.exists())
+                shard.write_bytes(b"sample")
+                prepare.download(True, source, trusted)
+                prepare.download(True)
+                lookup.assert_not_called()
+                prepare.download(False, source)
+                lookup.assert_called_once()
+                self.assertTrue((target / shard.name).samefile(shard))
+                self.assertFalse(source.is_symlink())
+                self.assertEqual(shard.read_bytes(), b"sample")
+
     def test_real_gitlink_matches_registered_model(self):
         entry = sp.check_output(["git", "-c", f"safe.directory={REPO}", "ls-files", "-s", "weights/" + rt.MODEL], cwd=HERE, text=True)
         self.assertTrue(entry.startswith(f"160000 {rt.REVISION} "))

@@ -127,20 +127,23 @@ def server(office, provider, port=8788):
                         codes = query.get("authCode", []) + query.get("code", [])
                         if not expected or query.get("state") != [expected] or len(codes) != 1 or not codes[0]:
                             return self.reply(303, location="/staff/?error=state")
+                        started = time.time_ns()
                         try:
-                            who = office.login(provider.corp, *provider.exchange(codes[0]))
-                        except dingtalk.Denied:
+                            who, generation = office.login(provider.corp, *provider.exchange(codes[0]), session=True)
+                        except dingtalk.Denied as exc:
+                            if exc.verified:
+                                office.deactivate(provider.corp, *exc.verified, started)
                             return self.reply(303, location="/staff/?error=member")
                         except FAILURES:
                             return self.reply(303, location="/staff/?error=login")
                         sessions.get(sid, consume=True)
-                        token = sessions.create((who, secrets.token_urlsafe(32)))
+                        token = sessions.create((who, generation, secrets.token_urlsafe(32)))
                         return self.reply(303, location="/staff/", cookies=[
                             cookie(LOGIN, "", 0), cookie(SESSION, token, sessions.ttl)])
                 session = sessions.get(sid)
                 if not session:
                     return self.reply(401)
-                who, csrf = session
+                who, generation, csrf = session
                 if self.command == "POST":
                     if (self.headers.get("Origin") != provider.origin or self.headers.get("X-CSRF") != csrf
                             or self.headers.get("Content-Type") != "application/json"):
@@ -156,7 +159,7 @@ def server(office, provider, port=8788):
                         if not isinstance(doc, dict) or doc.keys() != {"previous"}:
                             return self.reply(400)
                         try:
-                            key = office.claim(who, doc["previous"])
+                            key = office.claim(who, doc["previous"], generation)
                         except ValueError:
                             return self.reply(409)
                         return self.reply(200, {"key": key, "id": client_keys.digest(key)[:12]})
@@ -164,7 +167,8 @@ def server(office, provider, port=8788):
                     period = query.get("period", ["day"])
                     if query.keys() - {"period"} or len(period) != 1 or period[0] not in ("day", "week", "month"):
                         return self.reply(400)
-                    if not office.directory({}, who).get(who, {}).get("active"):
+                    member = office.directory({}, who).get(who, {})
+                    if not member.get("active") or member["generation"] != generation:
                         sessions.get(sid, consume=True)
                         return self.reply(401)
                     report = office.report(settings.live_gateway(), period[0], only=who)

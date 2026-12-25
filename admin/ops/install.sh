@@ -16,7 +16,16 @@ if [[ ! -e /src/admin/data/secrets/api.key ]]; then
     chown root:hf-api /src/admin/data/secrets/api.key
     chmod 0640 /src/admin/data/secrets/api.key
 fi
-runuser -u hf-api -- /usr/bin/python3 -B -c 'from admin import gateway; gateway.read_key()'
+# Included only by the trusted loopback Nginx upstream. Never display this file.
+proxy=/src/admin/data/secrets/proxy.conf
+if [[ ! -e $proxy ]]; then
+    token=$(openssl rand -hex 32)
+    (set -C; printf 'proxy_set_header X-HF-Proxy %s;\n' "$token" > "$proxy")
+    unset token
+    chown root:hf-api "$proxy"
+    chmod 0640 "$proxy"
+fi
+runuser -u hf-api -- /usr/bin/python3 -B -c 'from admin import gateway; gateway.read_key(); gateway.proxy_key()'
 units=(llm/deepseek1214/ops/hf-engine@.service admin/ops/hf-api@.service)
 systemd-analyze verify "${units[@]}"
 for f in "${units[@]}"; do

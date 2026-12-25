@@ -497,6 +497,7 @@ function simulated() {
     hit: last[4],
     kv,
     kvFree: kv * 0.328,
+    deviceKv: kv, deviceUsed: kv * 0.672, extendedKv: 0, extendedUsed: 0, cachedKv: kv * 0.12,
     reused: 286142202,
     ramUsed: cache * 0.624,
     complete: 42818 + tick,
@@ -936,7 +937,7 @@ function cache() {
   }
   return `<div class="card pad cache">
     <div class="wide title"><h2>KV 缓存</h2>${detailLink("settings", "调节")}</div>
-    ${bar("GPU KV 已占用", used, d.kv, mint, "tokens")}
+    ${bar("逻辑 KV 已占用", used, d.kv, mint, "tokens")}
     ${bar("主机前缀缓存", d.ramUsed, cap, blue, "GiB")}
     <div class="mini"><div><small>前缀命中率</small><b>${fmt(d.hit, 1)}%</b></div>
     <div><small>累计复用 Token</small><b>${short(d.reused)}</b></div></div>
@@ -971,10 +972,13 @@ function engineTable() {
     ["已完成请求", d.complete],
     ["失败请求", d.failed],
     ["取消请求", d.cancelled],
-    ["可用 KV Token", d.kvFree],
+    ["可用逻辑 KV Token", d.kvFree],
+    ["设备层已用 / 总量", [d.deviceUsed, d.deviceKv]],
+    ["主机扩展层已用 / 总量", [d.extendedUsed, d.extendedKv]],
+    ["可回收缓存 Token", d.cachedKv],
   ];
   const cards = totals.map(
-    ([label, value]) => `<div class="card pad"><small>${label}</small><strong>${fmt(value)}</strong></div>`
+    ([label, value]) => `<div class="card pad"><small>${label}</small><strong>${Array.isArray(value) ? value.map(n => short(n)).join(" / ") : fmt(value)}</strong></div>`
   );
   const rows = d.engines.map(
     ({ port, ok, metrics }) => `<tr><td>${esc(port)}</td>
@@ -1005,13 +1009,13 @@ function gpuTable(compact) {
 }
 
 function peerTable(compact) {
-  const columns = ["来源 IP", "类型", "连接", "在途", "请求数"];
+  const columns = ["TCP 对端", "入口客户端 IP", "类型", "连接", "在途", "请求数"];
   if (!compact) columns.push("异常", "其中流式中断", "上次耗时", "最近活动");
   return `<section class="card pad tablecard">
-    <div class="wide title"><h2>连接来源　${badge(state.peers.length + " IP", violet)}</h2>
+    <div class="wide title"><h2>连接来源　${badge(state.peers.length + " 条", violet)}</h2>
     ${compact ? detailLink("users", "全部连接") : '<input type="search" id="search" placeholder="筛选 IP 或类型">'}</div>
     ${table(columns, [], "peers")}
-    ${compact ? "" : '<p class="note">按网关看到的对端 IP 聚合。代理或 SSH 隧道可能显示为本机。仅保留最近 512 个来源和当前连接，计数从网关启动开始。</p>'}
+    ${compact ? "" : '<p class="note">TCP 连接按直接对端计数。经认证的代理另列客户端请求，入口 IP 可能是共享出口。仅保留最近 512 个来源和当前连接，计数从网关启动开始。</p>'}
   </section>`;
 }
 
@@ -1045,15 +1049,15 @@ function showPeers() {
   if ($("admission")) $("admission").innerHTML = admissionView();
   const compact = page === "overview";
   const rows = state.peers
-    .filter((p) => (p.ip + p.kind).includes(filter))
+    .filter((p) => (p.ip + (p.client || "") + p.kind).includes(filter))
     .sort((a, b) => b.tcp - a.tcp || b.last - a.last);
   $("peers").innerHTML =
     rows
       .slice(0, compact ? 8 : rows.length)
       .map(
         (r) => `<tr>
-    <td>${dot(r.tcp ? mint : "#a5b1c1")}${esc(r.ip)}</td><td>${badge(esc(r.kind), r.kind === "API" ? blue : violet)}</td>
-    <td>${fmt(r.tcp)}</td><td>${fmt(r.active)}</td><td>${fmt(r.requests)}</td>
+    <td>${dot(r.tcp ? mint : "#a5b1c1")}${esc(r.ip)}</td><td>${esc(r.client || "—")}</td><td>${badge(esc(r.kind), r.kind === "API" ? blue : violet)}</td>
+    <td>${r.client ? "—" : fmt(r.tcp)}</td><td>${fmt(r.active)}</td><td>${fmt(r.requests)}</td>
     ${compact ? "" : `<td>${fmt(r.errors)}</td><td>${fmt(r.incomplete ?? 0)}</td><td>${fmt(r.latency, 2)} s</td><td>${clock(r.last)}</td>`}
   </tr>`
       )
@@ -1281,6 +1285,12 @@ function budget() {
     c = draft[mode],
     { cache, used, min } = memoryPlan(mode, draft);
   const free = d.host.total - used - draft.ram;
+  const divisor = mode === "tp4" ? 1 : 2;
+  const cold = (used + min) / 2 + draft.ram / divisor;
+  const required = (used + min) / 2 + Math.max(0, draft.ram - (d.host.resident || 0)) / divisor;
+  const nodes = d.host.nodes ?? [[d.host.total / 2, d.host.total / 2], [d.host.total / 2, d.host.total / 2]];
+  const insufficient = nodes.length !== 2 || nodes.some(([capacity, available]) =>
+    capacity < cold || available < required);
   const restart = mode !== origin || JSON.stringify(c) !== JSON.stringify(base[mode]);
   const gatewayRestart =
     restart ||
@@ -1308,6 +1318,7 @@ function budget() {
   const err =
     free < min
       ? "超出预算，请减少缓存或员工内存"
+      : insufficient ? "NUMA 节点内存不足或未采集，请核对两侧余量"
       : draft.ram < base.ram && (d.host.workers == null || d.host.workers + 2 > draft.ram)
         ? "当前用量不允许降额，需留 2 GiB"
         : origin !== d.mode || JSON.stringify(base) !== JSON.stringify(d.config)
@@ -1321,6 +1332,9 @@ function budget() {
     line("推理预算（含缓存）", fmt(used, 1) + " GiB") +
     line("员工上限", draft.ram + " GiB") +
     line("最低保留", min + " GiB") +
+    line("每节点冷启动要求", fmt(cold, 1) + " GiB") +
+    line("每节点当前要求", fmt(required, 1) + " GiB") +
+    line("预计释放引擎后可用", nodes.length === 2 ? nodes.map(n => fmt(n[1], 1)).join(" / ") + " GiB" : "未采集") +
     line(
       "预计剩余",
       '<span style="color:' + (err ? gold : mint) + ';font-size:20px">' + fmt(free, 1) + " GiB</span>"

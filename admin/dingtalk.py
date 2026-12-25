@@ -13,6 +13,10 @@ CALLBACK = "/staff/callback"
 class Denied(Exception):
     """The directory explicitly identified a non-member."""
 
+    def __init__(self, verified=None):
+        super().__init__()
+        self.verified = verified
+
 
 def request(path, body=None, *, user_token=None, app_token=None):
     # Fixed hosts. Do not follow redirects, use ambient proxies or log URLs/tokens.
@@ -75,7 +79,7 @@ class DingTalk:
 
     def member(self, userid):
         row = self.directory("v2/user/get", userid=userid)
-        if row.get("active") is False or row.get("userid") != userid:
+        if row.get("active") is False or field(row, "userid") != userid:
             raise Denied
         if row.get("active") is not True:
             raise ValueError("Cannot verify membership")
@@ -86,11 +90,18 @@ class DingTalk:
             clientId=self.client, clientSecret=self.secret, code=code, grantType="authorization_code"))
         me = request("/v1.0/contact/users/me", user_token=field(doc, "accessToken"))
         union = field(me, "unionId")
-        result = self.directory("user/getbyunionid", unionid=union)
+        try:
+            result = self.directory("user/getbyunionid", unionid=union)
+        except Denied as exc:
+            raise Denied((union, None)) from exc
         if result.get("contact_type", 0) != 0:
-            raise Denied
+            raise Denied((union, None))
         userid = field(result, "userid")
-        verified, name = self.member(userid)
+        try:
+            verified, name = self.member(userid)
+        except Denied as exc:
+            # The corporate directory resolved this user from the OAuth identity.
+            raise Denied((union, userid)) from exc
         if union != verified:
-            raise Denied
+            raise Denied((union, userid))
         return union, userid, name

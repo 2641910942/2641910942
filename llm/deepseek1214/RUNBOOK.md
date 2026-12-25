@@ -94,6 +94,8 @@ sudo -u hf -H ./llm/deepseek1214/start-tp8.sh --check
 
 ## 3. 构建并取得 1214
 
+**先查已有数据。** 已手动下载普通权重目录时，构建后将本节最后的整包下载命令替换成[本地导入和离线复核](weights/README.md)。已安装企业服务时先按[授权数据升级说明](../../admin/README.md)准备配套备份。
+
 系统前提为 CUDA Toolkit 13.2.2、受支持的驱动、Rust 1.94.1 工具链、uv 0.13.9、Python 3.12。通过 [NVIDIA 安装指南](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/) 的 Ubuntu 24.04 签名仓库选择分支，先检查 `apt-cache policy cuda-toolkit-13-2`、驱动兼容和 Secure Boot。保留工作正常的驱动。按 [Rust](https://rust-lang.org/tools/install/) 和 [uv](https://docs.astral.sh/uv/getting-started/installation/) 官方分发校验安装器，将用户工具装到 hf 的 HOME，或安装已验证的系统二进制。不要把网络脚本直接送入管理员 shell。
 
 ```bash
@@ -242,6 +244,8 @@ done
 ```
 
 第一轮通过后，TP8 在 8K、64K 等短请求上按 **40 → 48 → 56 → 64** 逐档测。将上面 `levels` 改成单档，例如 `levels=(40)`，每档核对结果再继续。使用 64 路核心就可以测全部档位，无需为 40 或 56 路重新导出。网关目标应不低于该档，其他业务暂停。若比较不同核心，另起结果文件并记录核心散列、配置和实际可用 KV。
+
+每批先写 JSON 再判断是否升档。`attempted` 为提交数，`successful` 为完整收到 SSE 与有效用量的样本数。`failures` 按 HTTP 状态、超时、中断、用量缺失等分类。p95 只看有效样本，全部失败时为空。吞吐分母为整批耗时，含失败等待。若有失败，程序非零退出，检查记录后再决定是否继续。主 Key 测试用于基础性能比较，另用已授权的多员工测试账号验证共享和排队。
 
 结果中的 `concurrency` 是客户端提交数，`gateway_peak` 和 `queue_peak` 为网关上报的放行和等待峰值，`engine_peak` 为引擎活跃请求数的采样峰值。后者按端口先后读取，网关约每秒上报，短批次可能漏峰或返回 null。各字段取各自最大值，不能相加。用隔离负载，结合每端口指标、p95 首字与单请求生成速度选档。
 

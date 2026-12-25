@@ -37,6 +37,12 @@ def ready(ports, key, api=8000, host="127.0.0.1"):
     require(status == 200 and [x["id"] for x in json.loads(body)["data"]] == [MODEL], "wrong API model")
 
 
+class ProbeFailure(ValueError):
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 def chat(prompt, key, n=128, port=8000, barrier=None, host="127.0.0.1", *, maintenance=False):
     conn = http.client.HTTPConnection(host, port, timeout=1800)
     body = json.dumps(dict(model=MODEL, stream=True, max_tokens=n, stream_options={"include_usage": True},
@@ -57,8 +63,10 @@ def chat(prompt, key, n=128, port=8000, barrier=None, host="127.0.0.1", *, maint
     try:
         conn.request("POST", "/v1/chat/completions", body, headers)
         res = conn.getresponse()
-        require(res.status == 200 and "text/event-stream" in res.getheader("Content-Type", ""),
-                f"SSE failed on {port}, HTTP {res.status}")
+        if res.status != 200:
+            raise ProbeFailure(f"http_{res.status}")
+        if "text/event-stream" not in res.getheader("Content-Type", ""):
+            raise ProbeFailure("non_sse")
         for line in res:
             if not line.startswith(b"data:"):
                 continue
@@ -75,7 +83,8 @@ def chat(prompt, key, n=128, port=8000, barrier=None, host="127.0.0.1", *, maint
                 if piece:
                     first = first or time.monotonic()
                     count += len(piece)
-        require(first and count and done, "empty or truncated stream")
+        if not first or not count or not done:
+            raise ProbeFailure("incomplete")
         end = time.monotonic()
         details = usage.get("prompt_tokens_details") or {}
         return {"prompt_tokens": usage.get("prompt_tokens"), "generated": usage.get("completion_tokens"),
@@ -125,18 +134,41 @@ def batch(mode, key, concurrency, corpus, run_id, phase):
     host, port_api = access.check_local(access.load()["base"])
     barrier = threading.Barrier(concurrency)
     started = time.time()
+    clock = time.monotonic()
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         jobs = [pool.submit(chat, f"Work item {run_id}-{i}.\n{corpus}\nSummarize in 80 words.",
                             key, 256, port_api, barrier, host) for i in range(concurrency)]
         peaks = sample_load(mode, jobs, started)
-        rows = [job.result() for job in jobs]
-    require(all(r["generated"] and r["prompt_tokens"] for r in rows), "missing usage in stream")
+        wall = time.monotonic() - clock
+        rows, failures = [], {}
+        for job in jobs:
+            try:
+                row = job.result()
+                if not all(type(row[k]) is int and row[k] > 0 for k in ("generated", "prompt_tokens")):
+                    raise ProbeFailure("missing_usage")
+                rows.append(row)
+                continue
+            except ProbeFailure as exc:
+                reason = exc.reason
+            except (TimeoutError, threading.BrokenBarrierError):
+                reason = "timeout"
+            except (http.client.IncompleteRead, ConnectionResetError):
+                reason = "incomplete"
+            except (OSError, http.client.HTTPException):
+                reason = "transport"
+            except (ValueError, TypeError, KeyError, AttributeError):
+                reason = "invalid_response"
+            failures[reason] = failures.get(reason, 0) + 1
     t = sorted(r["ttft_s"] for r in rows)
-    wall = max(r["end"] for r in rows) - min(r["start"] for r in rows)
+    valid = len(rows)
     print(json.dumps(dict(mode=mode, phase=phase, run=run_id, concurrency=concurrency, **peaks,
-                          p50_ttft_s=statistics.median(t), p95_ttft_s=t[math.ceil(.95 * concurrency) - 1],
+                          attempted=concurrency, successful=valid, failed=concurrency-valid, failures=failures,
+                          p50_ttft_s=statistics.median(t) if t else None,
+                          p95_ttft_s=t[math.ceil(.95 * valid) - 1] if t else None,
                           wall_s=wall, e2e_output_tps=sum(r["generated"] for r in rows) / wall,
-                          requests_s=concurrency / wall, rows=rows)), flush=True)
+                          requests_s=valid / wall, rows=rows)), flush=True)
+    if failures:
+        raise SystemExit("Batch failed, results written. Stop before raising concurrency.")
 
 
 if __name__ == "__main__":

@@ -70,38 +70,67 @@ def database(path, *, write=False):
 class Company:
     def __init__(self, root):
         self.path = root / "control/policy.json"
+        self.guard = root / "guard/policy.sha256"
         self.staff = root / "identity/staff.sqlite"
         self.usage = root / "usage/daily.sqlite"
         self.lock = threading.Lock()
         self.cached = None
         self.stamp = None
 
+    def initialize(self, *, reviewed=False):
+        """Installer only. Never infer a fresh deployment from a missing policy."""
+        if self.guard.exists():
+            self.policy()
+            return
+        if not reviewed and any(p.exists() for p in (self.staff, self.usage, self.path)):
+            raise ValueError("已有企业数据，须先核验授权备份并迁移策略")
+        doc = json.loads(self.path.read_text()) if self.path.exists() else initial()
+        if (not isinstance(doc, dict) or "installation" in doc
+                or (self.staff.exists() and not self.path.exists())):
+            raise ValueError("授权文件不完整，请恢复匹配的备份")
+        doc.update(installation=secrets.token_hex(16), revision=secrets.token_hex(12))
+        self._publish(doc)
+        self.policy()
+
+    @staticmethod
+    def _validate_policy(doc):
+        if (not isinstance(doc, dict) or set(doc) != {"defaults", "people", "revision", "installation"}
+                or not re.fullmatch("[a-f0-9]{32}", doc["installation"])
+                or not isinstance(doc["people"], dict)):
+            raise ValueError("调度配置无效")
+        validate(doc["defaults"])
+        for who, item in doc["people"].items():
+            if (not re.fullmatch(r"(?:dd-[a-f0-9]{32}|key-[a-f0-9]{12})", who)
+                    or not isinstance(item, dict) or item.keys() - {"rule", "enabled", "revoked"}
+                    or type(item.get("revoked", 0)) is not int or item.get("revoked", 0) < 0):
+                raise ValueError("调度账户无效")
+            if "rule" in item:
+                validate(item["rule"], True)
+            if type(item.get("enabled", True)) is not bool:
+                raise ValueError("账户状态错误")
+        if not re.fullmatch("[a-f0-9]{24}", doc["revision"]):
+            raise ValueError("版本无效")
+
+    def _publish(self, doc):
+        self._validate_policy(doc)
+        # An interrupted two-file update must stop managed access, even after reboot.
+        body = json.dumps(doc, ensure_ascii=False, allow_nan=False)
+        settings.write_atomic(self.path, body, 0o640)
+        settings.write_atomic(self.guard, hashlib.sha256(body.encode()).hexdigest(), 0o640)
+
     def policy(self):
         with self.lock:
             try:
-                st = self.path.stat()
+                stamp = tuple((st.st_ino, st.st_ctime_ns, st.st_size)
+                              for st in (self.path.stat(), self.guard.stat()))
             except FileNotFoundError:
-                if self.cached:
-                    raise ValueError("调度配置丢失") from None
-                return initial()
-            stamp = st.st_ino, st.st_mtime_ns, st.st_size
+                raise ValueError("调度配置或版本凭据丢失") from None
             if stamp != self.stamp:
-                doc = json.loads(self.path.read_text())
-                if (not isinstance(doc, dict) or set(doc) != {"defaults", "people", "revision"}
-                        or not isinstance(doc["people"], dict)):
-                    raise ValueError("调度配置无效")
-                validate(doc["defaults"])
-                for who, item in doc["people"].items():
-                    if (not re.fullmatch(r"(?:dd-[a-f0-9]{32}|key-[a-f0-9]{12})", who)
-                            or not isinstance(item, dict) or item.keys() - {"rule", "enabled", "revoked"}
-                            or type(item.get("revoked", 0)) is not int or item.get("revoked", 0) < 0):
-                        raise ValueError("调度账户无效")
-                    if "rule" in item:
-                        validate(item["rule"], True)
-                    if type(item.get("enabled", True)) is not bool:
-                        raise ValueError("账户状态错误")
-                if not re.fullmatch("[a-f0-9]{24}", doc["revision"]):
-                    raise ValueError("版本无效")
+                body = self.path.read_bytes()
+                if hashlib.sha256(body).hexdigest() != self.guard.read_text():
+                    raise ValueError("调度配置与版本凭据不匹配")
+                doc = json.loads(body)
+                self._validate_policy(doc)
                 self.cached, self.stamp = doc, stamp
             return self.cached
 
@@ -129,66 +158,100 @@ class Company:
             else:
                 raise ValueError("未知调度操作")
             updated["people"][who] = item
-        settings.write_json(self.path, updated)
+        self._publish(updated)
         return updated["revision"]
 
-    def init_staff(self):
+    def init_staff(self, *, reviewed=False):
+        installation = self.policy()["installation"]
+        existing = self.staff.exists()
         with database(self.staff, write=True) as cx:
+            cx.execute("BEGIN IMMEDIATE")
+            cx.execute("CREATE TABLE IF NOT EXISTS binding(installation TEXT PRIMARY KEY)")
+            if not cx.execute("SELECT 1 FROM binding").fetchone():
+                if existing and not reviewed:
+                    raise ValueError("旧员工库需先核验并迁移")
+                cx.execute("INSERT INTO binding VALUES(?)", (installation,))
+            self._check_binding(cx)
             cx.execute("""CREATE TABLE IF NOT EXISTS accounts(
                 account TEXT PRIMARY KEY, name TEXT NOT NULL, userid TEXT NOT NULL, digest TEXT UNIQUE,
                 issued INTEGER NOT NULL DEFAULT 0, checked INTEGER NOT NULL, active INTEGER NOT NULL)""")
+            columns = {r["name"] for r in cx.execute("PRAGMA table_info(accounts)")}
+            for name in ("version", "generation"):
+                if name not in columns:
+                    cx.execute(f"ALTER TABLE accounts ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
         self.staff.chmod(0o640)
+
+    def _check_binding(self, cx):
+        doc = self.policy()
+        if not cx.execute("SELECT 1 FROM binding WHERE installation=?", (doc["installation"],)).fetchone():
+            raise ValueError("员工库与策略属于不同安装")
+        return doc
 
     @staticmethod
     def identity(corp, union):
         return "dd-" + hashlib.sha256(f"{corp}\0{union}".encode()).hexdigest()[:32]
 
-    def login(self, corp, union, userid, name):
+    def login(self, corp, union, userid, name, *, session=False):
         # Stable across key changes and display name changes. Do not store DingTalk tokens.
         who = self.identity(corp, union)
         with database(self.staff, write=True) as cx:
-            cx.execute("""INSERT INTO accounts(account,name,userid,checked,active) VALUES(?,?,?,?,1)
+            self._check_binding(cx)
+            row = cx.execute("""INSERT INTO accounts(account,name,userid,checked,active,version) VALUES(?,?,?,?,1,?)
                 ON CONFLICT(account) DO UPDATE SET name=excluded.name, userid=excluded.userid,
-                checked=excluded.checked, active=1""", (who, name, userid, int(time.time())))
-        return who
+                checked=excluded.checked, active=1,version=excluded.version RETURNING generation""",
+                             (who, name, userid, int(time.time()), time.time_ns())).fetchone()
+        return (who, row["generation"]) if session else who
 
     def due(self):
         with database(self.staff) as cx:
-            return cx.execute("SELECT account,userid,checked FROM accounts WHERE active AND checked<=?",
+            return cx.execute("SELECT account,userid,checked,version FROM accounts WHERE active AND checked<=?",
                               (int(time.time()) - 3600,)).fetchall()
 
     def recheck(self, row, name):
         # Do not overwrite a more recent interactive login.
         with database(self.staff, write=True) as cx:
-            match = row["account"], row["checked"]
+            match = row["account"], row["userid"], row["version"]
             if name:
-                cx.execute("UPDATE accounts SET name=?,checked=? WHERE account=? AND checked=?",
-                           (name, int(time.time()), *match))
+                cx.execute("UPDATE accounts SET name=?,checked=?,version=? WHERE account=? AND userid=? AND version=?",
+                           (name, int(time.time()), time.time_ns(), *match))
             else:
-                cx.execute("UPDATE accounts SET active=0,digest=NULL,issued=0 WHERE account=? AND checked=?", match)
+                self._deactivate(cx, *match)
+
+    @staticmethod
+    def _deactivate(cx, who, userid, through):
+        cx.execute("""UPDATE accounts SET active=0,digest=NULL,issued=0,generation=generation+1,version=?
+                      WHERE account=? AND (? IS NULL OR userid=?) AND version<=? AND active""",
+                   (time.time_ns(), who, userid, userid, through))
+
+    def deactivate(self, corp, union, userid, through):
+        with database(self.staff, write=True) as cx:
+            self._check_binding(cx)
+            self._deactivate(cx, self.identity(corp, union), userid, through)
 
     def authenticate(self, supplied):
         if not self.staff.exists():
             return None
         with database(self.staff) as cx:
+            doc = self._check_binding(cx)
             row = cx.execute("SELECT account, issued, checked, active FROM accounts WHERE digest=?",
                              (client_keys.digest(supplied),)).fetchone()
         if not row or not row["active"] or time.time() - row["checked"] >= STALE:
             return None
-        item = self.policy()["people"].get(row["account"], {})
+        item = doc["people"].get(row["account"], {})
         if item.get("enabled", True) and row["issued"] > item.get("revoked", 0):
             return row["account"]
         return None
 
-    def claim(self, who, previous):
+    def claim(self, who, previous, generation=None):
         # Compare the expected fingerprint in the same transaction. Two tabs cannot overwrite a new key.
         token = PREFIX + secrets.token_urlsafe(32)
         with database(self.staff, write=True) as cx:
             cx.execute("BEGIN IMMEDIATE")
             row = cx.execute("SELECT * FROM accounts WHERE account=?", (who,)).fetchone()
             now = time.time_ns() // 1_000_000
-            item = self.policy()["people"].get(who, {})
+            item = self._check_binding(cx)["people"].get(who, {})
             if (not row or not row["active"] or time.time() - row["checked"] >= STALE
+                    or (generation is not None and generation != row["generation"])
                     or not item.get("enabled", True)):
                 raise ValueError("当前账户不能领取 Key")
             if previous != (row["digest"] or "")[:12]:
@@ -207,11 +270,12 @@ class Company:
                 people[who] = dict(name=r["name"], kind="手动", id=r["id"],
                                    active=r["enabled"] and (not r["expires"] or time.time() < r["expires"]))
         if self.staff.exists():
-            query = "SELECT account,name,substr(digest,1,12) AS id,issued,checked,active FROM accounts"
+            query = "SELECT account,name,substr(digest,1,12) AS id,issued,checked,active,generation FROM accounts"
             with database(self.staff) as cx:
+                self._check_binding(cx)
                 for row in cx.execute(query + (" WHERE account=?" if only else ""), (only,) if only else ()):
                     people[row["account"]] = dict(name=row["name"], kind="钉钉", id=row["id"] or "",
-                                                  issued=row["issued"], active=bool(row["active"]) and
+                                                  issued=row["issued"], generation=row["generation"], active=bool(row["active"]) and
                                                   time.time() - row["checked"] < STALE)
         return people
 

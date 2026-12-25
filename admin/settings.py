@@ -37,6 +37,42 @@ def gateway_limit(mode, cfg):
     return min(cfg["limit"], len(PORTS[mode]) * profile(mode, cfg).concurrency)
 
 
+def node_memory(node):
+    info = {k: int(v) / 2**20 for k, v in re.findall(r"(\w+):\s+(\d+) kB", (node / "meminfo").read_text())}
+    return info["MemTotal"], info["MemFree"] + max(0, info["FilePages"] - info["Shmem"])
+
+
+def worker_resident():
+    # File pages already count as reclaimable in node_memory.
+    try:
+        stat = dict(line.split() for line in (CGROUP / "memory.stat").read_text().splitlines())
+        return (int(stat["anon"]) + int(stat["shmem"])) / GIB
+    except (OSError, KeyError, ValueError):
+        return 0
+
+
+def restart_memory(mode, sysfs=Path("/sys/devices/system/node"), cgroups=Path("/sys/fs/cgroup/system.slice")):
+    """Credit only resident anonymous/shared pages of the engine being replaced."""
+    try:
+        nodes = sorted(sysfs.glob("node[0-9]*"))
+        if [p.name for p in nodes] != ["node0", "node1"]:
+            return []
+        memory = [node_memory(p) for p in nodes]
+        credit = [0, 0]
+        if mode in PORTS:
+            unit = f"hf-engine@{mode}.service/memory.numa_stat"
+            for path in [cgroups / unit, *cgroups.glob("*/" + unit)]:
+                if path.is_file():
+                    for line in path.read_text().splitlines():
+                        if line.split()[0] in ("anon", "shmem"):
+                            for i, v in re.findall(r"N([01])=(\d+)", line):
+                                credit[int(i)] += int(v) / GIB
+                    break
+        return [(total, min(total, free + credit[i])) for i, (total, free) in enumerate(memory)]
+    except (OSError, KeyError, ValueError, IndexError):
+        return []
+
+
 def host():
     mem = {k: round(int(v) / 2**20, 1) for k, v in re.findall(
         r"^(MemTotal|MemAvailable):\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)}
@@ -45,7 +81,8 @@ def host():
         used = round(int(worker.read_text()) / GIB, 2)
     except (OSError, ValueError):
         used = None
-    return dict(total=mem["MemTotal"], free=mem["MemAvailable"], workers=used)
+    return dict(total=mem["MemTotal"], free=mem["MemAvailable"], workers=used,
+                nodes=restart_memory(live_gateway().get("mode")), resident=worker_resident())
 
 
 def read_json(path):
@@ -87,6 +124,12 @@ def write_atomic(path, text, perm, *, owner=None, durable=True):
             if durable:
                 os.fsync(tmp.fileno())
             os.replace(tmp.name, path)
+            if durable:
+                directory = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         except BaseException:
             Path(tmp.name).unlink(missing_ok=True)
             raise
@@ -136,9 +179,26 @@ def for_capacity(mode, capacity):
     return cfg
 
 
-def check_budget(mode, cfg, total):
+def check_budget(mode, cfg, total, *, nodes=None, worker_used=0):
     if budget(mode, cfg, total) < HEADROOM[mode]:
         raise ValueError(f"主机内存不足，需预留 {HEADROOM[mode]} GiB")
+
+    # A worker group without NUMA binding may grow entirely on one socket.
+    needed = (model.memory_gib(mode, cfg) + HEADROOM[mode]) / 2
+    divisor = 1 if mode == "tp4" else 2
+    cold = needed + cfg["ram"] / divisor
+    available = needed + max(0, cfg["ram"] - max(0, worker_used)) / divisor
+    if nodes is None:
+        nodes = [(total / 2, total / 2)] * 2
+    if len(nodes) != 2:
+        raise ValueError("无法核对两个 NUMA 节点的内存")
+    for i, (capacity, free) in enumerate(nodes):
+        if capacity < cold or free < available:
+            raise ValueError(f"NUMA {i} 内存不足，冷启动需 {cold:.1f} GiB，当前需 {available:.1f} GiB")
+
+
+def check_host(mode, cfg, mem):
+    check_budget(mode, cfg, mem["total"], nodes=mem.get("nodes"), worker_used=mem.get("resident", 0))
 
 
 def check_change(source, target, old, new):

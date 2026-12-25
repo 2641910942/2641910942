@@ -17,8 +17,19 @@ for account in hf-api hf-panel hf-staff; do
 done
 install -d -o root -g hf-company -m 0750 /src/admin/data/company
 install -d -o hf-api -g hf-company -m 2750 /src/admin/data/telemetry /src/admin/data/company/usage
-install -d -o hf-panel -g hf-company -m 2750 /src/admin/data/company/control
+install -d -o hf-panel -g hf-company -m 2750 /src/admin/data/company/{control,guard}
 install -d -o hf-staff -g hf-company -m 2750 /src/admin/data/company/identity
+[[ $# == 0 || ( $# == 1 && $1 == --reviewed-legacy ) ]] || exit 2
+runuser -u hf-panel -- /usr/bin/python3 -B -c '
+import sys
+from admin import company
+company.installed().initialize(reviewed=len(sys.argv) == 2)' "$@"
+if [[ -e /src/admin/data/company/identity/staff.sqlite ]]; then
+    runuser -u hf-staff -- /usr/bin/python3 -B -c '
+import sys
+from admin import company
+company.installed().init_staff(reviewed=len(sys.argv) == 2)' "$@"
+fi
 install -d -o hf-panel -g hf-panel -m 0700 /src/admin/data/panel
 install -d -o root -g root -m 0755 /src/admin/data/config
 touch /src/admin/data/control.lock

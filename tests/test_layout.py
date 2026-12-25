@@ -62,6 +62,15 @@ class Layout(unittest.TestCase):
                         "assert 'admin.gateway' not in sys.modules"],
                        cwd=REPO, check=True)
 
+    def test_nginx_separate_limits_and_origin(self):
+        template = (ADMIN / "ops/nginx.conf.example").read_text()
+        for zone in ("login", "portal", "api"):
+            self.assertEqual(template.count(f"limit_req zone=hf_{zone}_rate "), 1)
+        self.assertIn("add_header Retry-After 2 always;", template)
+        self.assertIn("proxy_set_header X-HF-Client-IP $remote_addr;", template)
+        self.assertIn("include /src/admin/data/secrets/proxy.conf;", template)
+        self.assertIn("if(current&&!document.hidden&&!busy)", staff.HTML.read_text())
+
     def test_runtime_data_ignored(self):
         paths = ["admin/data/secrets/api.key", "admin/data/telemetry/live.json",
                  "admin/data/company/control/policy.json", "llm/deepseek1214/data/models/config.json",

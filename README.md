@@ -26,6 +26,8 @@
 
 ## 操作入口
 
+已有 1214 普通权重目录时，先按[手工导入说明](llm/deepseek1214/weights/README.md)核验再导出。已有员工数据的服务器升级前，先按[授权数据升级](admin/README.md#授权数据升级)核对已停用名单和配套备份。
+
 | 任务 | 从这里开始 |
 |---|---|
 | 新服务器上架 | [Agent 维护约定](AGENTS.md) → [1214 接手手册](llm/deepseek1214/README.md) → [Ubuntu 24.04 部署和验收](llm/deepseek1214/RUNBOOK.md) |

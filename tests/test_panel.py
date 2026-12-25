@@ -1,4 +1,5 @@
 import copy
+from email.message import Message
 import json
 from pathlib import Path
 import tempfile
@@ -29,6 +30,27 @@ flare_http_requests_total{api="chat"} 5
 
 
 class Metrics(unittest.TestCase):
+    def test_kv_tiers_use_per_backend_page_sizes_and_report_unknown(self):
+        a = parse("flare_kv_page_tokens 128\nflare_device_kv_pages 40\nflare_free_device_kv_pages 4\n"
+                  "flare_host_kv_pages 60\nflare_free_host_kv_pages 6\nflare_cached_kv_tokens 384")
+        b = dict(a, kv_page_tokens=64, host_kv_pages=0, free_host_kv_pages=0)
+        row = panel.aggregate({1: a, 2: b}, {}, 10)
+        self.assertEqual((row["deviceKv"], row["deviceUsed"]), (7680, 6912))
+        self.assertEqual((row["extendedKv"], row["extendedUsed"], row["cachedKv"]), (7680, 6912, 768))
+        self.assertIsNone(panel.aggregate({1: a, 2: {}}, {}, 10)["deviceKv"])
+
+    def test_client_ip_needs_verified_local_proxy(self):
+        headers = Message()
+        headers["X-HF-Client-IP"] = "192.0.2.7"
+        headers["X-Forwarded-For"] = "192.0.2.99"
+        self.assertIsNone(gateway.client_ip("127.0.0.1", headers, KEY))
+        headers["X-HF-Proxy"] = KEY
+        self.assertIsNone(gateway.client_ip("10.0.0.1", headers, KEY))
+        self.assertIsNone(gateway.client_ip("127.0.0.1", headers, None))
+        self.assertEqual(gateway.client_ip("127.0.0.1", headers, KEY), "192.0.2.7")
+        headers["X-HF-Client-IP"] = "192.0.2.8"
+        self.assertIsNone(gateway.client_ip("127.0.0.1", headers, KEY))
+
     def test_two_ports_and_counter_resets(self):
         row = parse(DATA)
         self.assertNotIn("http_requests_total", row)

@@ -290,7 +290,7 @@ def apply(req):
     if old != req["before"]:
         raise ValueError("原配置已修改")
     mem = host()
-    s.check_budget(target, cfg, mem["total"])
+    s.check_host(target, cfg, mem)
     s.check_change(source, target, old, cfg)
     if cfg["ram"] < old["ram"] and (mem["workers"] is None or mem["workers"] + 2 > cfg["ram"]):
         raise ValueError("请先确认容器实际用量，降额后需留出 2 GiB")

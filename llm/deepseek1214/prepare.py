@@ -81,33 +81,79 @@ def verify_snapshot(snapshot, manifest):
     print("Verified", snapshot, len(shards), "shards")
 
 
-def download(offline=False):
+def official_manifest():
+    from huggingface_hub import HfApi
+    info = HfApi(endpoint="https://huggingface.co").model_info(REPO, revision=REVISION, files_metadata=True)
+    require(info.sha == REVISION and info.id == REPO, "unexpected repository or revision")
+    files = {f.rfilename: dict(size=f.size, lfs=bool(f.lfs), digest=f.lfs.sha256 if f.lfs else f.blob_id)
+             for f in info.siblings}
+    return dict(repo=REPO, revision=REVISION, files=files)
+
+
+def import_snapshot(source, snapshot, manifest):
+    # Keep one copy on the model volume. Verify the actual files to be exported
+    # before publishing the staging directory, and never overwrite a snapshot.
+    require(manifest["revision"] == REVISION and manifest["repo"] == REPO, "wrong snapshot identity")
+    files = manifest["files"]
+    require({p.name for p in source.glob("*.safetensors")} == {p for p in files if p.endswith(".safetensors")},
+            "missing or unexpected weight shards")
+    for name in files:
+        path = source / name
+        require(name and not Path(name).is_absolute() and ".." not in Path(name).parts
+                and path.is_file() and path.resolve() == path, "need regular local files inside import directory")
+    if snapshot.exists():
+        require(all((snapshot / name).is_file() and (snapshot / name).samefile(source / name)
+                    for name in files), "existing snapshot differs, inspect it before import")
+        verify_snapshot(snapshot, manifest)
+        return
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=snapshot.parent) as tmp:
+        staged = Path(tmp) / "snapshot"
+        for name in files:
+            dest = staged / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.link(source / name, dest, follow_symlinks=False)
+        verify_snapshot(staged, manifest)
+        staged.rename(snapshot)
+
+
+def download(offline=False, source=None, trusted=None):
     snapshot = HUB / ("models--" + REPO.replace("/", "--")) / "snapshots" / REVISION
     models = ROOT / "models"
     models.mkdir(exist_ok=True)
     record = models / (MODEL + ".json")
-    if offline:
+    link = models / MODEL
+    if offline and source is None:
+        require(record.is_file(), "no verified manifest, use --import-dir for manually downloaded files")
         verify_snapshot(snapshot, json.loads(record.read_text()))
         return
-    from huggingface_hub import HfApi, snapshot_download
-    endpoint = "https://huggingface.co"
-    info = HfApi(endpoint=endpoint).model_info(REPO, revision=REVISION, files_metadata=True)
-    require(info.sha == REVISION and info.id == REPO, "unexpected repository or revision")
-    files = {f.rfilename: dict(size=f.size, lfs=bool(f.lfs), digest=f.lfs.sha256 if f.lfs else f.blob_id)
-             for f in info.siblings}
-    manifest = dict(repo=REPO, revision=REVISION, files=files)
-    if not record.exists():
-        require(shutil.disk_usage(ROOT).free > 550 * GIB, "allow 550 GiB for first download")
-    path = snapshot_download(repo_id=REPO, revision=REVISION, cache_dir=HUB, endpoint=endpoint)
-    require(Path(path) == snapshot, "unexpected cache path")
-    verify_snapshot(snapshot, manifest)
-    link = models / MODEL
-    if not link.is_symlink():
+    if source is not None:
+        source = source.resolve(strict=True)
+        require(source.is_dir() and source.is_relative_to(ROOT.resolve()) and not source.is_relative_to(HUB.resolve()),
+                "import a regular directory under the model data directory, outside the Hub cache")
+    if link.is_symlink():
+        require(link.resolve() == snapshot.resolve(), "model link points elsewhere")
+    elif link.exists():
+        require(source == link.resolve(), "existing model directory, specify --import-dir with this directory")
+    if source is not None:
+        if trusted or offline:
+            manifest_file = trusted or record
+            require(manifest_file.is_file(), "offline import requires a trusted pinned --manifest")
+            manifest = json.loads(manifest_file.read_text())
+        else:
+            manifest = official_manifest()
+        import_snapshot(source, snapshot, manifest)
+    else:
+        if not record.exists():
+            require(shutil.disk_usage(ROOT).free > 550 * GIB, "allow 550 GiB for first download")
+        manifest = official_manifest()
+        from huggingface_hub import snapshot_download
+        path = snapshot_download(repo_id=REPO, revision=REVISION, cache_dir=HUB, endpoint="https://huggingface.co")
+        require(Path(path) == snapshot, "unexpected cache path")
+        verify_snapshot(snapshot, manifest)
+    if not link.exists() and not link.is_symlink():
         link.symlink_to(snapshot, target_is_directory=True)
-    require(link.resolve() == snapshot.resolve(), "model link points elsewhere")
-    tmp = record.with_suffix(".tmp")
-    tmp.write_text(json.dumps(manifest, indent=2) + "\n")
-    tmp.replace(record)
+    settings.write_json(record, manifest, 0o600)
 
 
 def run_cli(mode, argv):
@@ -163,9 +209,13 @@ if __name__ == "__main__":
     ap.add_argument("action", choices=["validate", "download", "export", "verify"])
     ap.add_argument("mode", nargs="?", choices=PORTS)
     ap.add_argument("--offline", action="store_true")
+    ap.add_argument("--import-dir", type=Path)
+    ap.add_argument("--manifest", type=Path)
     ap.add_argument("--src", type=Path, default=ROOT / "src", help="offline validation only")
     ap.add_argument("--capacity", type=int, choices=settings.TP8)
     a = ap.parse_args()
+    if (a.import_dir and a.action != "download") or (a.manifest and not a.import_dir):
+        ap.error("--import-dir is for download only, --manifest requires --import-dir")
     if a.capacity is not None and (a.action == "download" or a.mode != "tp8"):
         ap.error("--capacity only applies to TP8 export, verify and validate")
     if a.action != "download" and not a.mode:
@@ -184,6 +234,6 @@ if __name__ == "__main__":
                         "core digest mismatch")
                 print("Core SHA-256 OK")
             else:
-                download(a.offline)
+                download(a.offline, a.import_dir, a.manifest)
                 if a.action == "export":
                     export(a.mode, cfg)

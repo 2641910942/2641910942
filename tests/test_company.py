@@ -27,9 +27,10 @@ from test_stack import FakeBackend, live
 
 
 def office_at(root):
-    for name in ("control", "usage", "identity"):
+    for name in ("control", "guard", "usage", "identity"):
         (root/name).mkdir(parents=True)
     db = company.Company(root)
+    db.initialize()
     db.init_staff()
     db.init_usage()
     return db
@@ -201,6 +202,53 @@ class CompanyFlow(unittest.TestCase):
             self.assertEqual(self.chat(self.primary)[0], 200)
         settings.write_json(self.db.path, policy)
         self.assertEqual(self.chat()[0], 200)
+
+    def test_legacy_install_requires_review_and_keeps_disabled_accounts(self):
+        self.change(self.who, op="disable")
+        legacy = dict(self.db.policy())
+        legacy.pop("installation")
+        settings.write_json(self.db.path, legacy)
+        self.db.guard.unlink()
+        with company.database(self.db.staff, write=True) as cx:
+            cx.execute("DROP TABLE binding")
+        with self.assertRaises(ValueError):
+            self.db.initialize()
+        self.db.initialize(reviewed=True)
+        with self.assertRaises(ValueError):
+            self.db.init_staff()
+        self.db.init_staff(reviewed=True)
+        self.db.initialize()
+        self.assertIsNone(self.db.authenticate(self.token))
+        self.assertEqual(self.db.authenticate(self.second), self.other)
+
+    def test_partial_restore_cannot_authorize_revoked_key(self):
+        prior = self.db.path.read_bytes()
+        self.change(self.who, op="disable")
+        current = self.db.path.read_bytes()
+        root = self.db.staff.parents[1]
+        self.db.path.unlink()
+        cold = company.Company(root)
+        with self.assertRaises(ValueError):
+            cold.initialize()
+        with self.assertRaises(ValueError):
+            cold.authenticate(self.token)
+        with self.assertRaises(ValueError):
+            cold.claim(self.other, client_keys.digest(self.second)[:12])
+        self.assertEqual(self.chat()[0], 503)
+        self.assertEqual(self.chat(self.primary)[0], 200)
+        self.db.path.write_bytes(prior)
+        with self.assertRaises(ValueError):
+            company.Company(root).authenticate(self.token)
+        self.db.path.write_bytes(current)
+        self.assertIsNone(cold.authenticate(self.token))
+        self.assertEqual(cold.authenticate(self.second), self.other)
+        other = office_at(root / "separate")
+        other.staff = self.db.staff
+        with self.assertRaises(ValueError):
+            other.authenticate(self.token)
+        self.db.guard.unlink()
+        with self.assertRaises(ValueError):
+            company.Company(root).initialize(reviewed=True)
 
     def test_disable_and_revoke(self):
         self.change(self.who, op="disable")

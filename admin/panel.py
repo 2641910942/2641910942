@@ -67,6 +67,20 @@ def aggregate(samples, previous, now):
             return sum(m[name] for m in samples.values())
         return None
 
+    def tier(name):
+        # Page sizes may differ across replicas. Never multiply cluster sums.
+        capacity = occupied = 0
+        for m in samples.values():
+            pages, free = m.get(name), m.get("free_" + name)
+            size = m.get("kv_page_tokens")
+            if pages is None or free is None or free > pages or not size:
+                return None, None
+            capacity += pages * size
+            occupied += (pages - free) * size
+        return (capacity, occupied) if samples else (None, None)
+
+    device, device_used = tier("device_kv_pages")
+    extended, extended_used = tier("host_kv_pages")
     hits, queries = total("cache_hits_total"), total("cache_lookups_total")
     mem = total("host_cache_memory_bytes")
     return dict(time=now, ports=state, tokens=lifetime,
@@ -74,6 +88,8 @@ def aggregate(samples, previous, now):
                 decode=round(rates["generated"], 1) if continuous else None,
                 hit=round(100 * hits / queries, 2) if queries and hits is not None else None,
                 ramUsed=round(mem / GIB, 2) if mem is not None else None,
+                deviceKv=device, deviceUsed=device_used, extendedKv=extended, extendedUsed=extended_used,
+                cachedKv=total("cached_kv_tokens"),
                 kv=total("total_kv_tokens"), kvFree=total("free_kv_tokens"),
                 reused=total("cache_reused_tokens_total"), active=total("active_requests"),
                 queued=total("pending_requests"), complete=total("requests_completed_total"),
@@ -243,7 +259,7 @@ def server(collector, key, port=8787, *, office=None):
                         job = access_job(req, latest)
                     else:
                         mode, cfg = req["mode"], req["config"]
-                        s.check_budget(mode, cfg, latest["host"]["total"])
+                        s.check_host(mode, cfg, latest["host"])
                         old = s.load()
                         if req["before"] != old:
                             return self.reply({"error": "配置已变化，请刷新"}, 409)

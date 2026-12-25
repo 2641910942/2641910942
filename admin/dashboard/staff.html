@@ -197,7 +197,11 @@ document.querySelectorAll("[data-period]").forEach(b=>b.onclick=()=>{
 });
 window.addEventListener("pagehide",clearKey);
 window.addEventListener("pageshow",()=>refresh());
-setInterval(()=>{if(!document.hidden&&!busy)refresh()},10000);
+async function poll(){
+  if(current&&!document.hidden&&!busy)await refresh();
+  setTimeout(poll, 9000+Math.random()*2000);
+}
+setTimeout(poll, 9000+Math.random()*2000);
 </script>
 </body>
 </html>

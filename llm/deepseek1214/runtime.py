@@ -94,8 +94,7 @@ def inventory():
         socket_ids = {p.read_text().strip() for p in node.glob("cpu[0-9]*/topology/physical_package_id")}
         require(len(socket_ids) == 1, f"Unexpected CPU mapping: {node}")
         sockets.update(socket_ids)
-        info = {k: int(v) / 2**20 for k, v in re.findall(r"(\w+):\s+(\d+) kB", (node / "meminfo").read_text())}
-        memory.append((info["MemTotal"], info["MemFree"] + max(0, info["FilePages"] - info["Shmem"])))
+        memory.append(settings.node_memory(node))
     require(len(sockets) == 2, "Expected dual socket")
     require(shutil.which("numactl"), "Install numactl")
     groups = placement(idle=True)
@@ -120,20 +119,13 @@ def gpu_visibility():
 
 def live_plan(mode, cfg):
     groups, memory = inventory()
-    # File cache is already counted as reclaimable in inventory. Only credit
-    # memory that was actually subtracted from the free+file estimate.
-    try:
-        stat = dict(line.split() for line in (settings.CGROUP / "memory.stat").read_text().splitlines())
-        used = (int(stat["anon"]) + int(stat["shmem"])) / GIB
-    except (OSError, KeyError, ValueError):
-        used = 0
-    return plan(mode, groups, memory, cfg, worker_used=used)
+    return plan(mode, groups, memory, cfg, worker_used=settings.worker_resident())
 
 
 def plan(mode, groups, memory, config=None, *, worker_used=0):
     cfg = settings.DEFAULT if config is None else config
     nominal = 2 * min(m[0] for m in memory)
-    settings.check_budget(mode, cfg, nominal)
+    settings.check_budget(mode, cfg, nominal, nodes=memory, worker_used=worker_used)
     margin = settings.HEADROOM[mode]
     growth = max(0, cfg["ram"] - max(0, worker_used))
     tune = cfg[mode]

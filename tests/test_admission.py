@@ -81,6 +81,29 @@ class Queuing(unittest.TestCase):
                 self.fail(self.gate.snapshot())
             time.sleep(0.01)
 
+    def test_backend_outage_releases_waiter_without_post(self):
+        self.serve(2, api_wait=3.6)
+        self.update(0)
+        self.update(0, index=1)
+        pending = self.pool.submit(self.send, body("first"))
+        self.pending(1)
+        for node in self.nodes:
+            node.model = "offline"
+        self.assertEqual(pending.result(timeout=4)[0], 503)
+        self.assertFalse(any(n.events for n in self.nodes))
+
+    def test_waiter_uses_recovered_replica_without_another_request(self):
+        self.serve(2, api_wait=3.6)
+        a, b = self.nodes
+        b.model = "loading"
+        self.update(0)
+        pending = self.pool.submit(self.send, body("first"))
+        self.pending(1)
+        b.model = rt.MODEL
+        self.update(8*M, index=1)
+        self.assertEqual(pending.result(timeout=4)[0], 200)
+        self.assertEqual((a.events, b.events), ([], [body("first")]))
+
     def test_lost_headers_never_replay_post(self):
         class LostHeaders(Recorder):
             def do_POST(self):
