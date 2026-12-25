@@ -209,6 +209,28 @@ dialog p{margin:18px 0;line-height:1.8;color:#3b4e63;white-space:pre-line}
   .side nav button{width:auto}
   .access .keyrow{padding:10px}
 }
+.access .clientCard{grid-column:1/-1;margin:0}
+#keyCount{font-size:12px;color:var(--mint);background:#e9f7f3;border-radius:5px;padding:2px 7px}
+#clientKeys{margin-top:14px;max-height:335px;overflow:auto}
+.clientRow{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(115px,1fr) minmax(150px,1fr) auto;align-items:center;gap:10px;padding:11px 0;border-top:1px solid var(--edge);font-size:13px;color:var(--muted)}
+.clientName{display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--ink);overflow-wrap:anywhere}
+.clientRow .flex{gap:7px;justify-content:flex-end}
+.clientRow button{font-size:12px;padding:5px 11px}
+.clientRow [data-op=revoke]{color:#ae2b44}
+.emptyKeys{background:#f6f9fc;padding:17px;border-radius:8px;font-size:13px;color:var(--muted);text-align:center}
+#keyEditor{width:450px}
+#keyEditor .danger{background:#b32943}
+#keyDays{width:100%}
+@media(max-width:1000px){
+  .clientRow{grid-template-columns:1fr auto}
+  .clientRow .flex{grid-column:1/-1;justify-content:flex-start}
+}
+@media(max-width:580px){
+  .clientRow{display:flex;flex-wrap:wrap;justify-content:space-between;font-size:12px}
+  .clientName{width:100%}
+  .clientRow .flex{width:100%}
+  #keyEditor{padding:18px}
+}
 </style></head>
 <body>
 <div id="login" hidden class="card">
@@ -359,7 +381,12 @@ let config = {
 let simMode = "tp8",
   tick = 0,
   simTokens = 128463092;
-let simAccess = { base: "http://127.0.0.1:8000/v1", client: "", keyId: "29ea8cf41d70" };
+let simAccess = { base: "http://127.0.0.1:8000/v1", client: "", keyId: "29ea8cf41d70", revision: "demo" };
+let simClients = [
+  { id: "2cae36f99073", name: "研发助手", enabled: true, expires: 0 },
+  { id: "b642c41a81d0", name: "知识库问答", enabled: true, expires: Math.floor(Date.now() / 1000) + 604800 },
+  { id: "770db020f90c", name: "测试环境", enabled: false, expires: 0 },
+];
 function simulated() {
   const now = Math.floor(Date.now() / 1000),
     { instances: n, cache, used } = memoryPlan(simMode, config);
@@ -417,6 +444,7 @@ function simulated() {
   const budget = (n === 1 ? 24 : 8) * 1048576;
   return {
     access: simAccess,
+    clients: simClients,
     history,
     time: now,
     mode: simMode,
@@ -1191,10 +1219,166 @@ function randomHex(size) {
   ).join("");
 }
 
+const keyActions = { create: "新增", rotate: "轮换", enable: "启用", disable: "停用", revoke: "撤销" };
+
+function paintKeys(blocker) {
+  const rows = state.clients || [];
+  const now = state.time;
+  const active = rows.filter((r) => r.enabled && (!r.expires || r.expires > now));
+  $("keyCount").textContent = active.length + " / " + rows.length + " 启用";
+  $("addKey").disabled = !!blocker || rows.length >= 128;
+  $("clientHint").textContent =
+    blocker || "每个应用使用独立 Key，共享网关额度。在线变更无需重启，已接收的请求继续处理。";
+  $("clientKeys").innerHTML =
+    rows
+      .map((r) => {
+        const expired = r.expires && r.expires <= now;
+        const status = expired ? badge("已过期", gold) : r.enabled ? badge("启用", mint) : badge("已停用", gold);
+        const expiry = r.expires
+          ? new Date(r.expires * 1000).toLocaleString("zh-CN", { hour12: false })
+          : "长期有效";
+        const actions = ["rotate", ...(expired ? [] : [r.enabled ? "disable" : "enable"]), "revoke"];
+        return `<div class="clientRow">
+      <div class="clientName"><b>${esc(r.name)}</b>${status}</div>
+      <code>指纹 · ${esc(r.id)}</code><span>${esc(expiry)}${r.expires ? " 到期" : ""}</span>
+      <div class="flex">${actions.map((op) => `<button data-op="${op}" data-id="${esc(r.id)}" ${blocker ? "disabled" : ""}>${keyActions[op]}</button>`).join("")}</div>
+    </div>`;
+      })
+      .join("") ||
+    (state.access?.revision
+      ? '<div class="emptyKeys">尚未添加客户端 Key，可继续使用主 API Key。</div>'
+      : '<div class="emptyKeys">客户端 Key 清单不可用。</div>');
+  if ($("keyEditor").open) checkEdit();
+}
+
+function checkEdit() {
+  const name = $("keyName").value.trim();
+  const issuing = !$("keyIssue").hidden;
+  let err = "";
+  if (
+    posting ||
+    changeBlocker() ||
+    JSON.stringify(initialAccess) !== JSON.stringify(state.access) ||
+    state.mode !== accessMode
+  )
+    err = "请等待操作完成，或关闭后刷新当前配置。";
+  else if (
+    !$("keyName").disabled &&
+    (!/^[\p{L}\p{N}_ .-]{1,24}$/u.test(name) ||
+      state.clients.some((r) => r.name.toLowerCase() === name.toLowerCase()))
+  )
+    err = "请输入不重复的名称，限 1–24 个文字、数字、空格、点、下划线或连字符。";
+  else if (issuing && !/^[A-Za-z0-9_-]{32,128}$/.test($("clientSecret").value))
+    err = "请使用 32–128 位字母、数字、下划线或连字符。";
+  else if (issuing && !$("clientSaved").checked) err = "请先保存新 Key 并勾选确认。";
+  $("editError").textContent = err;
+  $("saveClient").disabled = !!err;
+}
+
+function editKey(op, row) {
+  const dialog = $("keyEditor");
+  const issuing = op === "create" || op === "rotate";
+  $("editTitle").textContent = keyActions[op] + "客户端 Key";
+  $("keyName").value = row?.name || "";
+  $("keyName").disabled = !!row;
+  $("keyIssue").hidden = !issuing;
+  $("keyDays").value = "30";
+  $("editImpact").textContent = {
+    create: "新 Key 仅用于模型 API。提交后无法再次查看明文。",
+    rotate: "旧 Key 将立即失效，新 Key 沿用原启停状态。请选择新的有效期。",
+    enable: "允许此 Key 恢复访问模型 API。",
+    disable: "暂停后续请求，之后可重新启用。",
+    revoke: "永久移除此 Key。后续请求会收到 401，已有请求不受影响。",
+  }[op];
+  $("saveClient").textContent = (demo ? "模拟" : "确认") + keyActions[op];
+  $("saveClient").classList.toggle("danger", op === "revoke");
+  if (issuing) $("genClient").click();
+  $("saveClient").onclick = () => {
+    checkEdit();
+    if ($("saveClient").disabled) return;
+    const edit = { op };
+    if (row) edit.id = row.id;
+    else edit.name = $("keyName").value.trim();
+    if (issuing) Object.assign(edit, { newKey: $("clientSecret").value, days: Number($("keyDays").value) });
+    sendAccess("keys", edit);
+  };
+  checkEdit();
+  dialog.showModal();
+}
+
+function setupKeys() {
+  $("addKey").onclick = () => editKey("create");
+  $("clientKeys").onclick = (e) => {
+    const btn = e.target.closest("button[data-op]");
+    if (!btn || btn.disabled) return;
+    const row = state.clients.find((r) => r.id === btn.dataset.id);
+    if (row) editKey(btn.dataset.op, row);
+  };
+  $("cancelClient").onclick = () => $("keyEditor").close();
+  $("keyEditor").onclose = function () {
+    this.querySelector("#clientSecret").value = "";
+    this.querySelector("#clientSaved").checked = false;
+  };
+  $("keyName").oninput = $("clientSaved").oninput = checkEdit;
+  $("clientSecret").oninput = () => {
+    $("clientSaved").checked = false;
+    checkEdit();
+  };
+  $("genClient").onclick = () => {
+    $("clientSecret").value = (demo ? "sk-demo-" : "sk-client-") + randomHex(32);
+    $("clientSecret").type = "password";
+    $("showClient").textContent = "显示";
+    $("clientSecret").oninput();
+  };
+  $("showClient").onclick = () => {
+    const show = $("clientSecret").type === "password";
+    $("clientSecret").type = show ? "text" : "password";
+    $("showClient").textContent = show ? "隐藏" : "显示";
+  };
+  $("copyClient").onclick = () => copyValue("copyClient", $("clientSecret").value);
+}
+
+function demoEdit(edit) {
+  const row = simClients.find((r) => r.id === edit.id);
+  if (edit.op === "revoke") simClients = simClients.filter((r) => r !== row);
+  else if (edit.newKey) {
+    const item = row || { name: edit.name, enabled: true };
+    Object.assign(item, {
+      id: randomHex(6),
+      expires: edit.days ? Math.floor(Date.now() / 1000) + 86400 * edit.days : 0,
+    });
+    if (!row) simClients.push(item);
+  } else row.enabled = edit.op === "enable";
+  simAccess.revision = randomHex(12);
+}
+
 function renderAccess() {
   initialAccess = state.access ? clone(state.access) : null;
   accessMode = state.mode;
   $("content").innerHTML = `<div class="halves access" id="accessPage">
+  <section class="card pad clientCard">
+    <div class="wide title"><div class="flex"><h2>客户端 Key</h2><span id="keyCount"></span></div>
+      <button class="primary" id="addKey">${icon("access", 15)}新增 Key</button>
+    </div>
+    <p class="note" id="clientHint"></p>
+    <div id="clientKeys"></div>
+  </section>
+  <dialog id="keyEditor" aria-labelledby="editTitle">
+    <h2 id="editTitle"></h2>
+    <p class="note" id="editImpact"></p>
+    <label for="keyName">客户端名称</label>
+    <input type="text" id="keyName" maxlength="24" placeholder="例如 研发助手" autocomplete="off">
+    <div id="keyIssue">
+      <label for="keyDays">有效期</label>
+      <select id="keyDays"><option value="1">1 天</option><option value="7">7 天</option><option value="30">30 天</option><option value="90">90 天</option><option value="365">365 天</option><option value="0">长期有效</option></select>
+      <div class="wide"><label for="clientSecret">新 Key</label><button class="ghost" id="genClient">重新生成</button></div>
+      <div class="flex"><input id="clientSecret" type="password" maxlength="128" spellcheck="false" autocomplete="new-password"><button id="showClient">显示</button><button id="copyClient">复制</button></div>
+      <p class="note">${demo ? "模拟数据，请勿填写真实密钥。" : "可直接使用随机 Key，或填入自己的高强度密钥。"}</p>
+      <label class="check"><input type="checkbox" id="clientSaved">我已保存新 Key，知道提交后无法找回</label>
+    </div>
+    <p class="note warn" id="editError" role="status"></p>
+    <div class="wide"><button id="cancelClient">取消</button><button id="saveClient" class="primary"></button></div>
+  </dialog>
   <section class="card pad">
    <div class="wide title"><h2>网关设置</h2>${badge("OpenAI 兼容", blue)}</div>
    <label for="baseUrl">主机监听地址 <span>Base URL</span></label>
@@ -1230,6 +1414,7 @@ function renderAccess() {
    <p class="note">仅限专用网桥。容器从 WORKER_KEY_FILE 读取员工密钥。</p>
   </section></div>
  </div>`;
+  setupKeys();
   $("baseUrl").value = initialAccess?.base || "";
   $("clientUrl").value = initialAccess?.client || "";
   for (const id of ["baseUrl", "clientUrl", "lanOk", "savedKey"])
@@ -1289,6 +1474,7 @@ async function copyValue(id, value) {
   } catch {
     b.textContent = "请手动复制";
     if (id === "copyKey") $("newKey").select();
+    if (id === "copyClient") $("clientSecret").select();
   }
   setTimeout(() => {
     b.innerHTML = label;
@@ -1298,7 +1484,14 @@ async function copyValue(id, value) {
 function accessError({ base, client, secret, lan }) {
   const a = state.access,
     old = initialAccess;
-  if (old?.keyId !== a?.keyId || old?.base !== a?.base || old?.client !== a?.client || state.mode !== accessMode)
+  if (!a?.revision) return "网关未加载密钥清单，请检查版本、文件格式和权限。";
+  if (
+    old?.revision !== a?.revision ||
+    old?.keyId !== a?.keyId ||
+    old?.base !== a?.base ||
+    old?.client !== a?.client ||
+    state.mode !== accessMode
+  )
     return "当前配置已变化，请还原草稿。";
   const match = base.match(/^http:\/\/(\d{1,3}(?:\.\d{1,3}){3}):([1-9]\d{3,4})\/v1$/);
   const ip = match?.[1] || "",
@@ -1336,9 +1529,10 @@ function updateAccess() {
     secret = $("newKey").value;
   const changed = base !== old?.base,
     lan = changed && !base.startsWith("http://127.0.0.1:");
-  const impact =
-    changed || secret
-      ? "等候中的请求将收到 503。排空在途推理后重启 API 网关，推理引擎与缓存保留。"
+  const impact = changed
+    ? "等候中的请求将收到 503。排空在途推理后重启 API 网关，推理引擎与缓存保留。"
+    : secret
+      ? "在线更换主 Key，已有请求继续处理，客户端 Key 保持有效。"
       : "只更新客户端示例地址，网关无需重启。";
   const changes = [];
   if (changed) changes.push("监听地址　" + base);
@@ -1348,6 +1542,7 @@ function updateAccess() {
   $("lanRow").hidden = !lan;
   $("showKey").disabled = $("copyKey").disabled = !secret;
   const err = blocked || accessError({ base, client, secret, lan });
+  paintKeys(err || (changes.length ? "请先应用或还原下方网关设置中的草稿。" : ""));
   $("applyAccess").disabled = Boolean(err || !changes.length);
   $("testAccess").disabled = !!blocked;
   $("accessHint").textContent =
@@ -1398,25 +1593,25 @@ function paintClient() {
         '", "messages":[{"role":"user","content":"你好"}]}\'';
 }
 
-async function sendAccess(action) {
+async function sendAccess(action, edit) {
   $("confirm").close();
   const x = updateAccess();
-  if ($(action === "test" ? "testAccess" : "applyAccess").disabled) return;
+  if ($(action === "keys" ? "saveClient" : action === "test" ? "testAccess" : "applyAccess").disabled) return;
   posting = true;
   updateAccess();
   try {
     if (demo) {
       if (action === "access") {
         const keyId = x.secret ? randomHex(6) : initialAccess.keyId;
-        simAccess = { base: x.base, client: x.client, keyId };
-      }
+        simAccess = { ...simAccess, base: x.base, client: x.client, keyId };
+      } else if (action === "keys") demoEdit(edit);
       localJob = {
         time: Date.now() / 1000,
         status: "ok",
         message: action === "test" ? "模拟测试完成，未访问真机" : "已模拟应用，未修改真机",
       };
     } else {
-      const body = { action, before: initialAccess, from: accessMode };
+      const body = { action, before: initialAccess, from: accessMode, ...edit };
       if (action === "access")
         Object.assign(body, {
           access: { base: x.base, client: x.client },
@@ -1426,13 +1621,15 @@ async function sendAccess(action) {
       await request("/api/access", { method: "POST", body: JSON.stringify(body) });
       state.pending = true;
     }
-    if (action === "access" && page === "access") {
+    if (action === "keys" && $("keyEditor")) $("keyEditor").close();
+    if (action !== "test" && page === "access") {
       $("newKey").value = "";
       awaitingAccess = true;
     }
     paused = false;
     await load(true);
   } catch (e) {
+    if ($("keyEditor")?.open) $("keyEditor").close();
     alertText(e.message, "failed");
   } finally {
     posting = false;

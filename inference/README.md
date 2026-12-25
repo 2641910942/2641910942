@@ -72,9 +72,11 @@ sudo ./start-tp8.sh --status
 sudo -u hf-api python3 -B probe.py tp8
 ```
 
-- 默认 API 为 `http://127.0.0.1:8000/v1`，管理端口为 8787。三份凭据用途不同，按 [登录与接入说明](dashboard/README.md) 建 SSH 隧道，禁止把密钥写入聊天、命令参数、截图和仓库。
+- 默认 API 为 `http://127.0.0.1:8000/v1`，管理端口为 8787。主机探针、管理员、客户端和员工凭据应分开保管，按 [登录与接入说明](dashboard/README.md) 建 SSH 隧道，禁止把密钥写入聊天、命令参数、截图和仓库。
 - “已提交”只表示入队。变更后等待主机验证，检查实际监听、模型列表、未授权访问返回 401 和流式结束标志。HTTPS 别名只用于客户端示例，反向代理需要单独验收。
 - 通过观察期再决定开机模式。汇报中注明提交、验收时间、所选模式与理由、负载、实测数据、回退版本、未通过项和下一步。报告放在 `/srv/hf/results/`，不要把模拟指标用于容量承诺。
+
+给应用或 Agent 分配凭据时，在 [API 接入 → 客户端 Key](dashboard/README.md#客户端-key-热重载) 中为每个应用新增独立 Key。客户端 Key 和主 Key 都支持在线轮换，无需停止推理。只改密钥无需重启网关，改监听地址仍需排空并重启网关。
 
 ## 维护与恢复
 
@@ -93,7 +95,7 @@ sudo -u hf-api python3 -B probe.py tp8
 |---|---|
 | 固定源码、权重和导出 | [sources.py](sources.py)、[prepare.py](prepare.py)、[权重说明](weights/README.md) |
 | 硬件检查、内存预算和运行 | [runtime.py](runtime.py)、[settings.py](settings.py)、[ops/control.sh](ops/control.sh) |
-| 接入地址、鉴权与流式探测 | [access.py](access.py)、[gateway.py](gateway.py)、[probe.py](probe.py) |
+| 接入地址、鉴权与流式探测 | [access.py](access.py)、[client_keys.py](client_keys.py)、[gateway.py](gateway.py)、[probe.py](probe.py) |
 | 动态放行和排队 | [admission.py](admission.py)、[引擎指标](engine_metrics.py)、[队列测试](tests/test_admission.py) |
 | 指标、交互与主机控制 | [traffic.py](traffic.py)、[panel.py](panel.py)、[dashboard/index.html](dashboard/index.html)、[apply_settings.py](apply_settings.py) |
 | 服务和容器 | [ops](ops)、[workers](workers)、[回归测试](tests) |

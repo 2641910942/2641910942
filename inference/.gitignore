@@ -6,5 +6,6 @@ __pycache__/
 *.key
 *.log
 *.keys.json
+clients.json
 *.safetensors
 results/

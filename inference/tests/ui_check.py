@@ -70,6 +70,22 @@ def demo(page):
         page.fill("#search", "172.30")
         assert page.locator("#peers tr").count() == 3
         page.click('nav [data-nav="access"]')
+        page.click("#addKey")
+        page.fill("#keyName", "知识库问答")
+        assert page.input_value("#clientSecret").startswith("sk-demo-")
+        page.check("#clientSaved")
+        assert page.is_disabled("#saveClient")
+        page.fill("#keyName", "演示助手")
+        page.click("#saveClient")
+        row = page.locator(".clientRow").filter(has_text="演示助手")
+        expect(row).to_have_count(1)
+        for op in ("disable", "enable", "rotate", "revoke"):
+            row.locator(f'[data-op="{op}"]').click()
+            if op == "rotate":
+                assert page.is_disabled("#saveClient")
+                page.check("#clientSaved")
+            page.click("#saveClient")
+        expect(row).to_have_count(0)
         page.fill("#baseUrl", "http://0.0.0.0:8100/v1")
         assert page.is_disabled("#applyAccess")
         page.fill("#baseUrl", "http://10.20.30.40:8100/v1")
@@ -96,6 +112,10 @@ def demo(page):
         for tab in ("overview", "trend", "users", "gpu", "settings", "access"):
             page.click(f'nav [data-nav="{tab}"]')
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), tab
+        page.click("#addKey")
+        assert page.evaluate("document.getElementById('keyEditor').scrollWidth <= innerWidth")
+        page.click("#cancelClient")
+        expect(page.locator("#clientSecret")).to_have_value("")
 
 
 def admin(page, tmp):
@@ -141,6 +161,34 @@ def gateway_ui(page):
         page.fill("#password", flow.admin)
         page.click("#signin button")
         page.click('nav [data-nav="access"]')
+        original = flow.api
+        page.click("#addKey")
+        page.fill("#keyName", "QA Agent")
+        page.select_option("#keyDays", "7")
+        client = page.input_value("#clientSecret")
+        assert client.startswith("sk-client-")
+        page.check("#clientSaved")
+        with page.expect_response("**/api/access") as response:
+            page.click("#saveClient")
+        assert response.value.status == 202
+        assert client not in s.JOB.read_text()
+        control.main()
+        page.click("#refresh")
+        expect(page.locator("#clientKeys")).to_contain_text("QA Agent")
+        expect(page.locator("#clientSecret")).to_have_value("")
+        assert client not in page.content()
+        assert flow.api is original
+        assert flow.status(client) == 200
+        page.click('[data-op="revoke"]')
+        with page.expect_response("**/api/access") as response:
+            page.click("#saveClient")
+        assert response.value.status == 202
+        control.main()
+        page.click("#refresh")
+        expect(page.locator("#clientKeys")).to_contain_text("尚未添加")
+        expect(page.locator("#addKey")).to_be_enabled()
+        assert flow.api is original
+        assert flow.status(client) == 401
         base = free_base()
         page.fill("#baseUrl", base)
         page.click("#generateKey")

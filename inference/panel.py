@@ -14,6 +14,7 @@ import time
 from urllib.parse import urlsplit
 
 import access
+import client_keys
 from engine_metrics import metrics
 import settings as s
 from settings import GIB, PORTS, host
@@ -119,12 +120,14 @@ class Collector:
                 avg(json_extract(data,'$.hit')), max(json_extract(data,'$.tokens'))
                 FROM history WHERE ts>=? GROUP BY ts/? ORDER BY 1""",
                                 (now - span, max(5, span // 120))).fetchall()
-        current = access.snapshot(s.live_gateway())
+        live = s.live_gateway()
+        current = access.snapshot(live)
         try:
             age = max(0, now - s.JOB.stat().st_mtime)
         except FileNotFoundError:
             age = None
-        return dict(self.latest, access=current, history=points, config=s.load(), job=s.read_json(s.RESULT),
+        return dict(self.latest, access=current, clients=live.get("clients", []), history=points,
+                    config=s.load(), job=s.read_json(s.RESULT),
                     maintenance=s.DRAIN.exists(),
                     pending=age is not None, pendingAge=age, stale=now - self.latest.get("time", 0) > 15)
 
@@ -141,19 +144,26 @@ def server(collector, key, port=8787):
             raise ValueError("网关配置已变化或未就绪，请刷新")
         if req["action"] == "test":
             return dict(action="test", before=before)
-        if req["action"] != "access":
+        if not before.get("revision"):
+            raise ValueError("网关未加载密钥清单，请检查服务版本与文件权限")
+        if req["action"] == "keys":
+            fields = client_keys.operation(req)
+            if bool(req.get("newKey")) != (fields["op"] in client_keys.ISSUE):
+                raise ValueError("请核对密钥操作")
+        elif req["action"] == "access":
+            cfg = access.validate(req["access"])
+            access.check_binding(before, cfg, req.get("allowLan"))
+            fields = dict(access=cfg, allowLan=req.get("allowLan") is True)
+        else:
             raise ValueError("未知操作")
-        cfg = access.validate(req["access"])
-        secret = req["newKey"]
+        secret = req.get("newKey", "")
         if type(secret) is not str:
             raise ValueError("密钥格式无效")
         if secret:
             access.validate_key(secret)
             if hmac.compare_digest(secret, key):
                 raise ValueError("不能使用管理密钥")
-        access.check_binding(before, cfg, req.get("allowLan"))
-        return dict(action="access", before=before, access=cfg,
-                    allowLan=req.get("allowLan") is True, channel=access.handoff(secret) if secret else "")
+        return dict(action=req["action"], before=before, **fields, channel=access.handoff(secret) if secret else "")
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 15

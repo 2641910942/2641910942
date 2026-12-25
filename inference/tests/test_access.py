@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import access
 import apply_settings as control
+import client_keys
 import gateway
 import panel
 import probe
@@ -100,9 +101,9 @@ class AccessFlow(unittest.TestCase):
     def activate(self):
         cfg, key = access.load(), gateway.read_key(access.KEY)
         host, port = access.check_local(cfg["base"])
-        api = self.restarter.enter_context(live(gateway.server(runtime.PORTS["tp8"], key, port, host=host, **gateway.gate_options("tp8", s.load()))))
+        api = self.restarter.enter_context(live(gateway.server(
+            runtime.PORTS["tp8"], key, port, host=host, binding=cfg, **gateway.gate_options("tp8", s.load()))))
         self.api = api
-        api.traffic.access = access.identity(cfg, key)
         api.traffic.jobs = s.load()["jobs"]
         stop = threading.Event()
 
@@ -158,11 +159,11 @@ class AccessFlow(unittest.TestCase):
         self.allow_engine = False
         self.assertEqual(s.read_json(s.RESULT)["status"], "ok")
 
-    def submit(self, change=None, secret="", action="access", token=None, old=None):
+    def submit(self, change=None, secret="", action="access", token=None, old=None, **edit):
         conn = http.client.HTTPConnection("127.0.0.1", self.console, timeout=5)
         try:
             body = {"action": action, "from": "tp8", "before": old or access.snapshot(s.read_json(s.LIVE)),
-                    "newKey": secret, "access": change or self.before}
+                    "newKey": secret, "access": change or self.before, **edit}
             conn.request("POST", "/api/access", json.dumps(body), {"Authorization": "Bearer "+(token or self.admin),
                                                                    "Content-Type": "application/json"})
             response = conn.getresponse()
@@ -225,3 +226,137 @@ class AccessFlow(unittest.TestCase):
         control.main()
         self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
         self.assertEqual(gateway.read_key(access.KEY), self.initial)
+
+    def hot(self, op, secret="", **edit):
+        api = self.api
+        self.assertEqual(self.submit(action="keys", op=op, secret=secret, **edit), 202)
+        if secret:
+            self.assertNotIn(secret, s.JOB.read_text())
+        with patch.object(control, "run") as run, patch.object(control, "drain") as drain:
+            control.main()
+        run.assert_not_called()
+        drain.assert_not_called()
+        self.assertIs(self.api, api)
+        self.assertEqual(s.read_json(s.RESULT)["status"], "ok")
+
+    def status(self, secret):
+        return probe.get(self.api.server_port, "/v1/models", secret)[0]
+
+    def test_hot_client_lifecycle_and_primary_rotation(self):
+        a, b, c, primary = (secrets.token_hex(32) for _ in range(4))
+        aid = client_keys.digest(a)[:12]
+        old = access.snapshot(s.live_gateway())
+        self.hot("create", a, name="研发", days=7)
+        self.assertEqual(self.submit(action="keys", old=old, op="disable", id=aid), 400)
+        self.hot("create", b, name="知识库", days=0)
+        self.assertEqual([self.status(k) for k in (a, b, self.initial, self.admin, None)], [200, 200, 200, 401, 401])
+        self.assertEqual(probe.chat("test", b, port=self.api.server_port)["characters"], 5)
+        self.assertEqual(probe.get(self.console, "/api/state", b)[0], 401)
+        code, state = probe.get(self.console, "/api/state", self.admin)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(state)["clients"][0]["id"], aid)
+        self.assertEqual(client_keys.path().stat().st_mode & 0o777, 0o640)
+        for secret in (a, b):
+            self.assertNotIn(secret.encode(), state)
+            self.assertNotIn(client_keys.digest(secret).encode(), state)
+            for file in (client_keys.path(), s.RESULT, s.LIVE, self.collector.db):
+                self.assertNotIn(secret.encode(), file.read_bytes())
+        self.api.bridge = True
+        self.assertEqual(self.status(a), 401)
+        self.api.bridge = False
+        self.hot("disable", id=aid)
+        self.assertEqual((self.status(a), self.status(b)), (401, 200))
+        self.hot("enable", id=aid)
+        self.assertEqual(self.status(a), 200)
+        self.hot("rotate", c, id=aid, days=30)
+        self.assertEqual([self.status(k) for k in (a, b, c)], [401, 200, 200])
+        api = self.api
+        self.assertEqual(self.submit(secret=primary), 202)
+        control.main()
+        self.assertIs(self.api, api)
+        self.assertEqual([self.status(k) for k in (self.initial, primary, b, c)], [401, 200, 200, 200])
+        self.hot("revoke", id=client_keys.digest(c)[:12])
+        self.restarter.close()
+        self.activate()
+        self.assertEqual([self.status(k) for k in (a, b, c, primary)], [401, 200, 401, 200])
+
+    def test_revoke_mid_stream_rechecks_keepalive(self):
+        secret = secrets.token_hex(32)
+        self.hot("create", secret, name="流式测试", days=1)
+        resume = threading.Event()
+
+        def stream(handler):
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            handler.wfile.write(b"data: first\n\n")
+            handler.wfile.flush()
+            resume.wait(10)
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.api.server_port, timeout=5)
+        self.addCleanup(conn.close)
+        with patch.object(FakeBackend, "do_POST", stream):
+            conn.request("POST", "/v1/chat/completions", json.dumps({"model": runtime.MODEL}),
+                         {"x-api-key": secret, "Connection": "keep-alive"})
+            resp = conn.getresponse()
+            try:
+                self.assertEqual(resp.readline(), b"data: first\n")
+                self.hot("revoke", id=client_keys.digest(secret)[:12])
+                self.assertEqual(self.status(secret), 401)
+            finally:
+                resume.set()
+            self.assertIn(b"data: [DONE]", resp.read())
+            sock = conn.sock
+            self.assertIsNotNone(sock)
+            conn.request("GET", "/v1/models", headers={"x-api-key": secret})
+            self.assertIs(conn.sock, sock)
+            self.assertEqual(conn.getresponse().status, 401)
+
+    def test_expiry_bad_files_and_empty_set_fail_closed(self):
+        secret = secrets.token_hex(32)
+        self.hot("create", secret, name="过期测试", days=1)
+        rows = client_keys.load()
+        with patch.object(client_keys.time, "time", return_value=rows[0]["expires"]):
+            self.assertEqual(self.status(secret), 401)
+        self.assertEqual(self.status(secret), 200)
+        client_keys.path().chmod(0o644)
+        self.assertEqual(self.status(secret), 401)
+        client_keys.save(rows)
+        self.assertEqual(self.status(secret), 200)
+        client_keys.path().write_text('{"version":1,"keys":[')
+        self.assertEqual((self.status(secret), self.status(self.initial)), (401, 200))
+        client_keys.path().unlink()
+        self.assertEqual((self.status(secret), self.status(None)), (401, 401))
+        access.KEY.write_text("")
+        self.assertEqual((self.status(self.initial), self.status(None)), (401, 401))
+
+    def test_reject_duplicate_role_conflicts_and_bad_edits(self):
+        worker, a = secrets.token_hex(32), secrets.token_hex(32)
+        (self.tmp/"workers.key").write_text(worker)
+        self.hot("create", a, name="a", days=0)
+        for name, days, secret in [("b", True, a), ("c", 15, a), ("bad\nname", 1, a), ("d", 1, self.admin)]:
+            self.assertEqual(self.submit(action="keys", op="create", name=name, days=days, secret=secret), 400)
+        for secret in (a, worker, self.initial):
+            self.assertEqual(self.submit(action="keys", op="create", name="b", days=1, secret=secret), 202)
+            control.main()
+            self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
+        self.assertEqual(self.submit(secret=a), 202)
+        control.main()
+        self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
+        self.assertEqual(len(client_keys.load()), 1)
+        self.assertEqual((self.status(a), self.status(self.initial)), (200, 200))
+
+    def test_missing_receipt_never_resurrects_revoked_client(self):
+        a, b = secrets.token_hex(32), secrets.token_hex(32)
+        self.hot("create", a, name="a", days=0)
+        self.assertEqual(self.submit(action="keys", op="create", secret=b, name="b", days=1), 202)
+        with patch.object(control, "wait_keys", side_effect=[RuntimeError(), None]):
+            control.main()
+        self.assertEqual((self.status(a), self.status(b)), (200, 401))
+        self.assertEqual(self.submit(action="keys", op="revoke", id=client_keys.digest(a)[:12]), 202)
+        with patch.object(control, "wait_keys", side_effect=RuntimeError()):
+            control.main()
+        self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
+        self.assertEqual(self.status(a), 401)

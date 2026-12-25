@@ -10,6 +10,7 @@ import threading
 import time
 
 import access
+import client_keys
 from admission import Admission, Rejected
 import settings
 from traffic import Traffic
@@ -55,14 +56,15 @@ def gate_options(mode, cfg):
 
 
 def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="127.0.0.1",
-           worker_key=None, worker_limit=WORKER_LIMIT, queue_limit=settings.DEFAULT["queueLimit"],
+           binding=None, worker_key=None, worker_limit=WORKER_LIMIT, queue_limit=settings.DEFAULT["queueLimit"],
            api_wait=settings.DEFAULT["apiWait"], worker_wait=settings.DEFAULT["workerWait"]):
     if not key:
         raise ValueError("Missing API key")
     if worker_key is not None and (not worker_key or worker_key == key):
         raise ValueError("Use a separate, nonempty worker key")
     gate = Admission(ports, limit, worker_limit, queue_limit, api_wait, worker_wait)
-    traffic = Traffic(gate)
+    keys = client_keys.HotKeys(binding, worker_key) if binding else None
+    traffic = Traffic(gate, keys)
     probe = ModelProbe(host="127.0.0.1", tp8_port=0, hf_ports=ports, cache_ttl_s=2)
     current = ContextVar("gateway_request")
 
@@ -117,7 +119,7 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
                 return self.worker
             if self.worker:
                 return self.client_address[0] == "127.0.0.1"
-            return super()._check_auth()
+            return keys.verify(supplied) if keys else super()._check_auth()
 
         def _handle(self):
             self.connection.settimeout(65)
@@ -205,8 +207,8 @@ if __name__ == "__main__":
     mode = sys.argv[1]
     binding, key, cfg = access.load(), read_key(), settings.load()
     host, port = access.check_local(binding["base"])
-    with server(PORTS[mode], key, listen=port, host=host, worker_key=workers, **gate_options(mode, cfg)) as api:
-        api.traffic.access = access.identity(binding, key)
+    with server(PORTS[mode], key, listen=port, host=host, binding=binding, worker_key=workers,
+                **gate_options(mode, cfg)) as api:
         api.traffic.jobs = cfg["jobs"]
         stop = threading.Event()
         threading.Thread(target=api.traffic.gate.monitor, args=(stop,), daemon=True).start()

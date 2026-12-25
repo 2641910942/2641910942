@@ -9,6 +9,7 @@ import subprocess as sp
 import time
 
 import access
+import client_keys
 import settings as s
 from settings import CGROUP, GIB, PORTS, host
 
@@ -110,7 +111,7 @@ def start(mode, full=True):
     started = time.time()
     run("systemctl", "start", *units(mode, full))
     cfg = s.load()
-    identity = access.identity(access.load(), access.KEY.read_text().strip())
+    identity = client_keys.identity(access.load(), access.KEY.read_text().strip(), client_keys.load())
     expected = {k: cfg[k] for k in s.QUEUE_DEFAULTS}
     expected["limit"] = s.gateway_limit(mode, cfg)
     for _ in range(30):
@@ -177,11 +178,42 @@ def deploy(source, target, save, restore, *, restart, full, success):
         result("ok", success)
 
 
+def wait_keys(live, expected):
+    # The gateway publishes the exact immutable snapshot it uses for authentication.
+    written = time.time()
+    for _ in range(40):
+        current = s.live_gateway()
+        if (current.get("time", 0) >= written and current.get("since") == live["since"]
+                and current.get("mode") == live["mode"]
+                and current.get("access") == expected):
+            return
+        time.sleep(0.2)
+    raise RuntimeError("网关未确认密钥热更新")
+
+
+def hot_update(live, expected, save, restore):
+    result("running", "正在热更新密钥，现有请求继续执行")
+    try:
+        save()
+        wait_keys(live, expected)
+    except Exception:
+        if restore is None:
+            # Never enable a revoked credential just because telemetry is unavailable.
+            result("failed", "停用或撤销未得到确认，未自动恢复旧 Key。请立即检查网关和密钥清单")
+            return
+        restore()
+        wait_keys(live, live["access"])
+        result("failed", "密钥更新失败，已恢复旧配置并核对网关指纹")
+        return
+    result("ok", "主机已生效 · 原网关已确认密钥热更新，未重启服务")
+
+
 def apply_access(req, live):
     mode = req["source"]
     old = access.load()
     previous = access.validate_key(access.KEY.read_text().strip())
-    if access.snapshot(live) != req["before"] or live.get("access") != access.identity(old, previous):
+    rows = client_keys.load()
+    if access.snapshot(live) != req["before"] or live.get("access") != client_keys.identity(old, previous, rows):
         raise ValueError("网关状态已变化")
     if req["action"] == "test":
         result("running", "正在检查当前网关的模型、鉴权与流式响应")
@@ -189,14 +221,23 @@ def apply_access(req, live):
         result("ok", "当前网关已通过 1214 模型、鉴权与 SSE 测试")
         return
 
-    new = access.validate(req["access"])
-    secret = access.receive(req["channel"]) if req["channel"] else previous
-    rotate = secret != previous
-    if rotate:
+    secret = access.receive(req["channel"]) if req["channel"] else ""
+    if secret:
+        fingerprint = client_keys.digest(secret)
+        if secret == previous or any(r["digest"] == fingerprint for r in rows):
+            raise ValueError("密钥重复")
         for name in ("panel.key", "workers.key"):
             other = access.KEY.with_name(name)
             if other.exists() and other.read_text().strip() == secret:
-                raise ValueError("主 API Key 不可复用管理或员工密钥")
+                raise ValueError("不可复用管理或员工密钥")
+    if req["action"] == "keys":
+        updated = client_keys.change(rows, req, secret)
+        restore = None if req["op"] in ("disable", "revoke") else lambda: client_keys.save(rows)
+        return hot_update(live, client_keys.identity(old, previous, updated),
+                          lambda: client_keys.save(updated), restore)
+
+    new = access.validate(req["access"])
+    rotate = bool(secret)
     access.check_binding(old, new, req.get("allowLan"))
     rebind = new["base"] != old["base"]
     if not (rotate or rebind):
@@ -207,8 +248,12 @@ def apply_access(req, live):
     def save(binding, key):
         if rotate:
             access.replace_key(key)
-        s.write_json(access.FILE, binding, 0o644)
+        if new != old:
+            s.write_json(access.FILE, binding, 0o644)
 
+    if not rebind:
+        return hot_update(live, client_keys.identity(new, secret, rows),
+                          lambda: save(new, secret), lambda: save(old, previous))
     deploy(mode, mode, lambda: save(new, secret), lambda: save(old, previous),
            restart=True, full=False, success="主机已生效 · 网关地址、密钥指纹、鉴权与 SSE 均已验证")
 
@@ -220,7 +265,7 @@ def apply(req):
         raise ValueError("请求无效或已过期")
     if s.DRAIN.exists():
         raise ValueError("已有维护任务暂停接入")
-    if req.get("action") in ("test", "access"):
+    if req.get("action") in ("test", "access", "keys"):
         return apply_access(req, live)
     if "action" in req:
         raise ValueError("未知操作")

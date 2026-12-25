@@ -7,12 +7,13 @@ import settings
 
 
 class Traffic:
-    def __init__(self, gate=None):
+    def __init__(self, gate=None, keys=None):
         self.gate = gate
         self.lock = threading.Lock()
         self.rows = collections.OrderedDict()
         self.started = time.time()
-        self.access = self.jobs = None
+        self.keys = keys
+        self.jobs = None
 
     def change(self, peer, event, worker=None, code=0, duration=0):
         now = time.time()
@@ -43,8 +44,9 @@ class Traffic:
     def snapshot(self, mode):
         with self.lock:
             peers = [dict(row) for row in self.rows.values()]
+        access, clients = self.keys.snapshot() if self.keys else (None, [])
         return dict(mode=mode, time=time.time(), since=self.started, peers=peers,
-                    access=self.access, jobs=self.jobs, admission=self.gate.snapshot() if self.gate else None,
+                    access=access, clients=clients, jobs=self.jobs, admission=self.gate.snapshot() if self.gate else None,
                     **{k: sum(p[k] for p in peers) for k in ("tcp", "active", "workers")})
 
     def record(self, mode):

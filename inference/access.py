@@ -1,5 +1,4 @@
 """Local OpenAI gateway bindings, credential rotation and private one-shot handoff."""
-import hashlib
 import ipaddress
 import json
 import re
@@ -72,12 +71,8 @@ def load():
 
 def validate_key(key):
     if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", key, re.ASCII):
-        raise ValueError("主 API Key 需为 32–128 位字母、数字、下划线或连字符")
+        raise ValueError("API Key 需为 32–128 位字母、数字、下划线或连字符")
     return key
-
-
-def identity(cfg, key):
-    return dict(base=cfg["base"], keyId=hashlib.sha256(key.encode("ascii")).hexdigest()[:12])
 
 
 def replace_key(value):
@@ -136,4 +131,4 @@ def snapshot(live):
     cfg = load()
     if current.get("base") != cfg["base"]:
         return None
-    return dict(cfg, keyId=current["keyId"])
+    return dict(cfg, keyId=current["keyId"], revision=current.get("revision"))
