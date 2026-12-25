@@ -1,0 +1,24 @@
+[Unit]
+Description=HyperFlare telemetry and private console
+RequiresMountsFor=/src/admin/data
+Wants=hfworkers.slice
+After=local-fs.target hfworkers.slice
+
+[Service]
+User=hf-panel
+Group=hf-panel
+WorkingDirectory=/src
+LoadCredential=panel.key:/src/admin/data/secrets/panel.key
+ExecStart=/usr/bin/python3 -Bu -m admin.panel
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/src/admin/data/panel /src/admin/data/company/control
+InaccessiblePaths=/src/llm/deepseek1214/data /src/admin/data/secrets
+Restart=on-failure
+MemoryMax=1G
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

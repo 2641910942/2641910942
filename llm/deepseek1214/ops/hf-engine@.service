@@ -1,0 +1,27 @@
+[Unit]
+Description=HyperFlare 1214 engine %i
+After=local-fs.target
+RequiresMountsFor=/src/llm/deepseek1214/data
+StartLimitIntervalSec=1800
+StartLimitBurst=3
+
+[Service]
+StandardOutput=append:/src/llm/deepseek1214/logs/%N.log
+StandardError=inherit
+User=hf
+Group=hf
+WorkingDirectory=/src
+Environment=HOME=/src/llm/deepseek1214/data
+Environment=TMPDIR=/src/llm/deepseek1214/data/tmp
+Environment=PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -Bu -m llm.deepseek1214.runtime serve %i
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=90
+KillMode=control-group
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes

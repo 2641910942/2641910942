@@ -1,0 +1,47 @@
+# Include under http {} only after replacing the example VPN address, CIDR, DNS and cert paths.
+limit_req_zone $binary_remote_addr zone=hf_rate:10m rate=10r/s;
+limit_conn_zone $server_name zone=hf_total:1m;
+server {
+    listen 192.0.2.10:443 ssl;
+    server_name llm.example.invalid;
+    ssl_certificate /src/admin/data/secrets/tls/fullchain.pem;
+    ssl_certificate_key /src/admin/data/secrets/tls/private.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    allow 192.0.2.0/24;
+    deny all;
+    access_log off;
+    client_max_body_size 16m;
+    client_body_timeout 30s;
+    # Allow a 64-request burst to reach the bounded gateway queue on this private ingress.
+    limit_req zone=hf_rate burst=64 nodelay;
+    limit_req_status 429;
+    limit_conn_status 429;
+    # Enable hf-staff.service with your internal DingTalk app. Never proxy the admin port.
+    location ^~ /staff/ {
+        client_max_body_size 1k;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_cache off;
+        proxy_next_upstream off;
+        proxy_pass http://127.0.0.1:8788;
+    }
+    location ~ ^/v1/(models|chat/completions)$ {
+        # Reserve the gateway's 64 active + 128 waiting slots for inference only.
+        limit_conn hf_total 192;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Cookie "";
+        proxy_set_header X-API-Key "";
+        proxy_hide_header X-HF-Backend-Port;
+        proxy_hide_header X-HF-Route;
+        proxy_buffering off;
+        proxy_request_buffering on;
+        proxy_cache off;
+        proxy_next_upstream off;
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
+        proxy_pass http://127.0.0.1:8000;
+    }
+    location / { return 404; }
+}

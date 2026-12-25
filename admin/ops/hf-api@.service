@@ -1,0 +1,29 @@
+[Unit]
+Description=Local authenticated 1214 API %i
+RequiresMountsFor=/src/admin/data
+Wants=hf-engine@%i.service
+After=hf-engine@%i.service
+
+[Service]
+StandardOutput=append:/src/admin/data/logs/%N.log
+StandardError=inherit
+User=hf-api
+Group=hf-api
+WorkingDirectory=/src
+ExecStart=/usr/bin/python3 -Bu -m admin.gateway %i
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+TasksMax=256
+MemoryMax=6G
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-/src/admin/data/telemetry -/src/admin/data/company/usage
+ProtectHome=yes
+InaccessiblePaths=/src/llm/deepseek1214/data
+
+[Install]
+WantedBy=multi-user.target

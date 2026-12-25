@@ -1,7 +1,7 @@
 [submodule "inference/upstream"]
-	path = inference/upstream
+	path = llm/deepseek1214/upstream
 	url = https://github.com/a775828b-dot/hyperflare_86kd.git
 [submodule "weights-1214"]
-	path = inference/weights/DeepSeek-V4.1-Flash-1214
+	path = llm/deepseek1214/weights/DeepSeek-V4.1-Flash-1214
 	url = https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
 	update = none

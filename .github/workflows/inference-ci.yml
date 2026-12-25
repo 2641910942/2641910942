@@ -13,7 +13,7 @@ permissions:
 defaults:
   run:
     shell: bash
-    working-directory: inference
+    working-directory: .
 
 env:
   PYTHONDONTWRITEBYTECODE: '1'
@@ -34,20 +34,20 @@ jobs:
         with:
           python-version: '3.12'
       - name: Fetch only the pinned source submodule
-        run: git submodule update --init --depth 1 -- upstream
+        run: git submodule update --init --depth 1 -- llm/deepseek1214/upstream
       - name: Check shell syntax and Compose configuration
         run: |
-          for script in *.sh ops/*.sh workers/*.sh; do
+          for script in llm/deepseek1214/*.sh llm/deepseek1214/ops/*.sh admin/ops/*.sh admin/workers/*.sh; do
             bash -n "$script"
           done
-          HF_API_GID=12345 docker compose -f workers/compose.yaml config --quiet
+          HF_API_GID=12345 docker compose -f admin/workers/compose.yaml config --quiet
       - name: Run offline regression tests
         run: python -m unittest discover -s tests -v
       - name: Preview both deployment modes
         run: |
-          ./start-tp4.sh --plan
+          ./llm/deepseek1214/start-tp4.sh --plan
           for capacity in 32 48 64; do
-            ./start-tp8.sh --plan "$capacity"
+            ./llm/deepseek1214/start-tp8.sh --plan "$capacity"
           done
 
   recipes:
@@ -63,18 +63,18 @@ jobs:
         with:
           python-version: '3.12'
       - name: Fetch only the pinned source submodule
-        run: git submodule update --init --depth 1 -- upstream
+        run: git submodule update --init --depth 1 -- llm/deepseek1214/upstream
       - name: Install the test runner
         run: python -m pip install pytest==9.2.0
       - name: Run upstream tests
-        run: python -m pytest -p no:cacheprovider -q upstream/tests
+        run: python -m pytest -p no:cacheprovider -q llm/deepseek1214/upstream/tests
       - name: Verify source patches and resolve TP4 and TP8 parameters
         run: |
           src="$RUNNER_TEMP/hf-1214/src"
-          python sources.py "$src" --audit-only
-          python prepare.py validate tp4 --src "$src"
+          python -m llm.deepseek1214.sources "$src" --audit-only
+          python -m llm.deepseek1214.prepare validate tp4 --src "$src"
           for capacity in 32 48 64; do
-            python prepare.py validate tp8 --capacity "$capacity" --src "$src"
+            python -m llm.deepseek1214.prepare validate tp8 --capacity "$capacity" --src "$src"
           done
 
   dashboard:
@@ -90,7 +90,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Fetch only the pinned source submodule
-        run: git submodule update --init --depth 1 -- upstream
+        run: git submodule update --init --depth 1 -- llm/deepseek1214/upstream
       - name: Install browser test dependencies
         run: |
           python -m pip install playwright==1.56.0

@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch for authenticated configuration requests
+RequiresMountsFor=/src/admin/data
+
+[Path]
+PathExists=/src/admin/data/panel/request.json
+Unit=hf-tune.service
+
+[Install]
+WantedBy=multi-user.target

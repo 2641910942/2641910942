@@ -1,0 +1,13 @@
+[Unit]
+Description=Apply validated HyperFlare settings
+RequiresMountsFor=/src/admin/data
+
+[Service]
+Type=oneshot
+WorkingDirectory=/src
+ExecStart=/usr/bin/python3 -Bu -m admin.apply_settings
+TimeoutStartSec=60min
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/src/llm/deepseek1214/config /src/admin/data/config /src/admin/data/panel /src/admin/data/control.lock /src/admin/data/secrets
+ProtectHome=yes

@@ -1,0 +1,26 @@
+[Unit]
+Description=Employee API keys and personal usage via DingTalk
+RequiresMountsFor=/src/admin/data
+After=network-online.target
+
+[Service]
+User=hf-staff
+Group=hf-staff
+WorkingDirectory=/src
+LoadCredential=dingtalk.json:/src/admin/data/secrets/dingtalk.json
+ExecStart=/usr/bin/python3 -Bu -m admin.staff
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/src/admin/data/company/identity
+InaccessiblePaths=/src/llm/deepseek1214/data /src/admin/data/secrets /src/admin/data/panel
+Restart=on-failure
+RestartSec=10
+TasksMax=128
+MemoryMax=512M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
