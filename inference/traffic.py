@@ -15,7 +15,7 @@ class Traffic:
         self.keys = keys
         self.jobs = None
 
-    def change(self, peer, event, worker=None, code=0, duration=0):
+    def change(self, peer, event, worker=None, code=0, duration=0, *, incomplete=False):
         now = time.time()
         with self.lock:
             if peer not in self.rows:
@@ -23,7 +23,7 @@ class Traffic:
                     old = next((p for p, r in self.rows.items() if not r["tcp"]), None)
                     if old is not None:
                         self.rows.pop(old)
-                self.rows[peer] = dict(ip=peer, tcp=0, active=0, requests=0, errors=0,
+                self.rows[peer] = dict(ip=peer, tcp=0, active=0, requests=0, errors=0, incomplete=0,
                                        workers=0, last=now, kind="连接", latency=None)
             self.rows.move_to_end(peer)
             row = self.rows[peer]
@@ -38,7 +38,8 @@ class Traffic:
             elif event == "end":
                 row["active"] -= 1
                 row["workers"] -= int(worker)
-                row["errors"] += int(not 200 <= code < 400)
+                row["errors"] += int(incomplete or not 200 <= code < 400)
+                row["incomplete"] += int(incomplete)
                 row["latency"] = round(duration, 3)
 
     def snapshot(self, mode):

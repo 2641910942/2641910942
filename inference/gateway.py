@@ -1,7 +1,8 @@
 """Private, single-model Chat Completions API. Put TLS ingress in front."""
-from contextvars import ContextVar
 import hmac
+import http.client
 import ipaddress
+import json
 import re
 import select
 import socket
@@ -66,20 +67,7 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
     keys = client_keys.HotKeys(binding, worker_key) if binding else None
     traffic = Traffic(gate, keys)
     probe = ModelProbe(host="127.0.0.1", tp8_port=0, hf_ports=ports, cache_ttl_s=2)
-    current = ContextVar("gateway_request")
-
-    class Router(dp.HyperFlareDualRouter):
-        def acquire(self, path, payload, *, healthy_ports, raw_len, headers):
-            if not isinstance(payload, dict) or payload.get("model") != MODEL:
-                raise Rejected(400, f"expected JSON for {MODEL}")
-            route = super().acquire
-
-            def choose(eligible):
-                return route(path, payload, healthy_ports=eligible, raw_len=raw_len, headers=headers)
-
-            return gate.acquire(current.get(), payload, healthy_ports, choose)
-
-    router = Router(ports=ports, max_inflight=gate.per_port)
+    router = dp.HyperFlareDualRouter(ports=ports, max_inflight=gate.per_port)
     probe.on_backend_switch(router.reset)
     base = upstream.make_streaming_router_handler(probe, router, api_key=key)
 
@@ -108,7 +96,7 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
                 self.send_header("Retry-After", "2")
 
         def _check_auth(self):
-            # Called again by the upstream handler. Re-evaluate each keep-alive request.
+            # Re-evaluate each keep-alive request.
             auth = self.headers.get("Authorization", "")
             supplied = (auth[7:] if auth.lower().startswith("bearer ")
                         else self.headers.get("x-api-key", "")).strip()
@@ -141,27 +129,58 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
             start = time.monotonic()
             ip = self.client_address[0]
             self.status_code = 0
+            self.incomplete = False
             traffic.change(ip, "start", self.worker)
             try:
                 return self._admit(size)
             finally:
-                traffic.change(ip, "end", self.worker, self.status_code, time.monotonic() - start)
+                traffic.change(ip, "end", self.worker, self.status_code, time.monotonic() - start,
+                               incomplete=self.incomplete)
+
+        def _maintenance_probe(self):
+            nonce = self.headers.get("X-HF-Probe", "")
+            if (not nonce or not nonce.isascii() or self.worker
+                    or self.client_address[0] != self.connection.getsockname()[0]
+                    or not hmac.compare_digest(nonce, settings.probe_nonce())):
+                return False
+            primary = keys.current()[0] if keys else key
+            auth = self.headers.get("Authorization", "")
+            return bool(primary and auth.isascii() and hmac.compare_digest(auth, "Bearer " + primary))
 
         def _admit(self, size):
             # Count the request before checking maintenance so drain cannot miss it.
-            if settings.DRAIN.exists():
+            paused = settings.DRAIN.exists()
+            canary = paused and self._maintenance_probe()
+            if paused and not canary:
                 return self._send_json(503, {"error": "model maintenance"})
             poll = select.poll()
             poll.register(self.connection, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
             try:
                 with gate.request(self.worker, size, lambda: bool(poll.poll(0))) as ticket:
-                    token = current.set(ticket)
+                    ticket.probe = canary
+                    body = self.rfile.read(size)
+                    if len(body) != size:
+                        raise Rejected(400, "incomplete request body")
                     try:
-                        # The upstream handler parses once and passes the original bytes
-                        # through unchanged, including tools, message history and SSE flags.
-                        return super()._handle()
+                        payload = json.loads(body)
+                    except ValueError as exc:
+                        raise Rejected(400, "invalid JSON") from exc
+                    if not isinstance(payload, dict) or payload.get("model") != MODEL:
+                        raise Rejected(400, f"expected JSON for {MODEL}")
+                    target = probe.detect()
+                    if not target["online"]:
+                        probe.invalidate()
+                        raise Rejected(502, "inference backend unavailable")
+
+                    def choose(eligible):
+                        return router.acquire(self.path, payload, healthy_ports=eligible, raw_len=size,
+                                              headers=self.headers)
+
+                    lease = gate.acquire(ticket, payload, target["ports"], choose)
+                    try:
+                        self._forward(lease, body)
                     finally:
-                        current.reset(token)
+                        router.release(lease, ok=200 <= self.status_code < 300 and not self.incomplete)
             except Rejected as exc:
                 if exc.status == 499:
                     self.status_code = 499
@@ -171,6 +190,56 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
                 self._send_json(exc.status, {"error": str(exc)})
             except RecursionError:
                 self._send_json(400, {"error": "JSON nesting too deep"})
+
+        def _forward(self, lease, body):
+            # The backend might have started generation even if no headers arrived.
+            # Use a fresh loopback socket and never replay the POST on another port.
+            conn = http.client.HTTPConnection("127.0.0.1", lease.port, timeout=15)
+            try:
+                conn.connect()
+                conn.sock.settimeout(1800)
+                conn.request("POST", self.path, body, {"Content-Type": "application/json", "Connection": "close"})
+                with conn.getresponse() as response:
+                    self._relay(response, lease)
+            except (OSError, http.client.HTTPException):
+                probe.invalidate()
+                if not self.status_code:
+                    self._send_json(502, {"error": "backend unavailable or outcome unknown"})
+                else:
+                    # Headers are committed. No second status or successful final
+                    # chunk after an interrupted stream.
+                    self.close_connection = True
+                    self.status_code = 502
+            finally:
+                conn.close()
+
+        def _relay(self, response, lease):
+            sse = response.headers.get_content_type() == "text/event-stream" and 200 <= response.status < 300
+            self.incomplete = sse
+            chunked = self.request_version >= "HTTP/1.1" and response.status != 204
+            self.send_response(response.status)
+            for name, value in response.getheaders():
+                if name.lower() not in dp.HOP_HEADERS:
+                    self.send_header(name, value)
+            self.send_header("X-HF-Backend-Port", str(lease.port))
+            self.send_header("X-HF-Route", lease.reason)
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            self._write_connection_headers(chunked and self._client_wants_keep_alive())
+            self.end_headers()
+            tail = b""
+            while data := response.read1(65536):
+                if sse:
+                    tail = (tail + data)[-128:]
+                if chunked:
+                    self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                else:
+                    self.wfile.write(data)
+            if response.length or (sse and not re.search(rb"(?:^|\n)data: *\[DONE\]\r?\n\r?\n\s*\Z", tail)):
+                raise http.client.IncompleteRead(b"")
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
+            self.incomplete = False
 
     if host != "127.0.0.1" and not access.private(host):
         raise ValueError("Only a local or private address is allowed")

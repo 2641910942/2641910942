@@ -23,7 +23,9 @@ class Rejected(Exception):
 def estimate(payload, size):
     """Charge the whole wire payload, chat framing and output allowance. Never edit the request."""
     replies = [payload.get(k) for k in ("max_tokens", "max_completion_tokens")]
-    output = max((n for n in replies if type(n) is int and n > 0), default=8192)
+    # The pinned 1214 recipes do not set max_new_tokens. Helios defaults to the
+    # remaining context, so a short prompt alone is not a bounded-output request.
+    output = max((n for n in replies if type(n) is int and n > 0), default=CONTEXT)
     messages = payload.get("messages")
     framing = 512 + (16 * len(messages) if isinstance(messages, list) else 0)
     return min(CONTEXT, size + framing + output)
@@ -38,6 +40,7 @@ class Ticket:
     ports: tuple = ()
     entered: float = 0
     started: float = 0
+    probe: bool = False
 
 
 class Admission:
@@ -81,10 +84,12 @@ class Admission:
             return
         # A retiring slot cannot be reused yet. Running requests already count
         # against this limit, so a gauge of just the free slots would double-charge.
-        slots = min(32, self.per_port)
-        if "active_requests" in row and "free_request_slots" in row:
-            slots = min(self.per_port, row["active_requests"] + row["free_request_slots"])
         with self.condition:
+            if "active_requests" in row and "free_request_slots" in row:
+                slots = min(self.per_port, row["active_requests"] + row["free_request_slots"])
+            else:
+                previous = self.samples.get(port)
+                slots = min(32, previous[3] if previous else self.per_port)
             self.samples[port] = (sampled, total, min(total, free + cached), slots)
             self.condition.notify_all()
 
@@ -106,10 +111,12 @@ class Admission:
             ceiling = (24 if len(self.ports) == 1 else 8) * CONTEXT
             budget = min(ceiling, total * 8 // 10) if total else ceiling
             if not fresh:
-                slots = min(self.per_port, 32)
+                slots = min(slots if total else self.per_port, 32)
                 budget = min(budget, (16 if len(self.ports) == 1 else 4) * CONTEXT)
             available = budget - reserved
-            if fresh:
+            if total:
+                # Expiration may tighten a limit but cannot turn a full pool into
+                # an empty one. Keep the last pressure reading until a new sample.
                 # Checkpoint pages may be evicted. Debit admissions newer than the scrape
                 # separately, without subtracting every running context from free twice.
                 recent = sum(t.tokens for t in active if t.started >= sampled)
@@ -136,8 +143,6 @@ class Admission:
 
     def acquire(self, ticket, payload, ports, choose):
         with self.condition:
-            # The upstream router can retry once after a failed connection.
-            self.running.pop(ticket, None)
             ticket.ports = tuple(p for p in ports if p in self.ports)
             if not ticket.ports:
                 raise Rejected(503, "no healthy backend")
@@ -148,7 +153,7 @@ class Admission:
             try:
                 while True:
                     now = time.monotonic()
-                    if settings.DRAIN.exists():
+                    if not ticket.probe and settings.DRAIN.exists():
                         raise Rejected(503, "model maintenance")
                     if ticket.disconnected():
                         self.cancelled += 1

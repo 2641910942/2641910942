@@ -136,7 +136,8 @@ class AccessFlow(unittest.TestCase):
             if self.failure and "--backends-only" in args:
                 self.failure = False
                 raise RuntimeError("Simulated readiness failure")
-            probe.smoke("tp8", gateway.read_key(access.KEY), 0, "--backends-only" in args)
+            probe.smoke("tp8", gateway.read_key(access.KEY), 0, "--backends-only" in args,
+                        maintenance="--maintenance-probe" in args)
 
     def apply_model_fixture(self):
         """Exercise the real planner and launch verifier with a simulated systemd process tree."""
@@ -171,6 +172,42 @@ class AccessFlow(unittest.TestCase):
             return response.status
         finally:
             conn.close()
+
+    def test_maintenance_only_admits_local_primary_canary(self):
+        client = secrets.token_hex(32)
+        self.hot("create", client, name="client", days=1)
+        port = self.api.server_port
+        with control.paused():
+            nonce = s.probe_nonce()
+            self.assertTrue(nonce)
+            self.assertEqual(s.DRAIN.stat().st_mode & 0o777, 0o640)
+            for key, header in ((client, nonce), (self.initial, ""), (self.initial, "wrong")):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("POST", "/v1/chat/completions", json.dumps({"model": runtime.MODEL}),
+                                 {"Authorization": "Bearer " + key, "X-HF-Probe": header})
+                    self.assertEqual(conn.getresponse().status, 503)
+                finally:
+                    conn.close()
+            probe.smoke("tp8", self.initial, 0, maintenance=True)
+        self.assertEqual(s.probe_nonce(), "")
+
+    def test_failed_rebind_and_failed_rollback_leave_private_snapshot(self):
+        rotated = secrets.token_hex(32)
+        self.assertEqual(self.submit(dict(self.before, base=free_base()), rotated), 202)
+        with (patch.object(control, "check", side_effect=[None, RuntimeError(), RuntimeError()]),
+              patch.object(control, "start"), patch.object(control, "stop"), patch.object(control, "drain"),
+              self.assertRaises(control.RecoveryError)):
+            control.main()
+        backup = access.KEY.with_name("rollback.json")
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(s.read_json(backup)["primary"], self.initial)
+        self.assertEqual(s.read_json(backup)["access"], self.before)
+        self.assertTrue(s.DRAIN.exists())
+        self.assertEqual(s.probe_nonce(), "")
+        for file in (s.RESULT, s.LIVE, s.DRAIN, access.FILE):
+            self.assertNotIn(self.initial, file.read_text())
+            self.assertNotIn(rotated, file.read_text())
 
     def test_change_then_recover(self):
         old_port = self.api.server_port
@@ -211,6 +248,7 @@ class AccessFlow(unittest.TestCase):
         control.main()
         self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
         self.assertEqual(access.load()["base"], new["base"])
+        self.assertFalse(access.KEY.with_name("rollback.json").exists())
         self.assertEqual(gateway.read_key(access.KEY), credential)
         self.assertEqual(probe.get(self.api.server_port, "/v1/models", credential)[0], 200)
         self.assertFalse(s.DRAIN.exists() or s.JOB.exists())
@@ -241,6 +279,24 @@ class AccessFlow(unittest.TestCase):
 
     def status(self, secret):
         return probe.get(self.api.server_port, "/v1/models", secret)[0]
+
+    def test_key_control_survives_engine_metric_outage(self):
+        token = secrets.token_hex(32)
+        uid = client_keys.digest(token)[:12]
+        self.hot("create", token, name="test", days=1)
+        self.collector.latest.update(online=False, time=0, mode=None)
+        self.assertEqual(self.collector.view(300)["accessMode"], "tp8")
+        self.assertEqual(self.submit(action="test"), 400)
+        self.assertEqual(self.submit(dict(base=free_base(), client="")), 400)
+        self.assertEqual(self.submit(action="keys", op="revoke", id=uid, token=token), 401)
+        with patch.object(s, "live_gateway", return_value={}):
+            self.assertEqual(self.submit(action="keys", op="revoke", id=uid), 400)
+        self.assertEqual(self.status(token), 200)
+        self.hot("disable", id=uid)
+        self.assertEqual(self.status(token), 401)
+        self.hot("enable", id=uid)
+        self.hot("revoke", id=uid)
+        self.assertEqual(self.status(token), 401)
 
     def test_hot_client_lifecycle_and_primary_rotation(self):
         a, b, c, primary = (secrets.token_hex(32) for _ in range(4))

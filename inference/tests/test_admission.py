@@ -54,6 +54,7 @@ class Queuing(unittest.TestCase):
         api = self.ctx.enter_context(live(gateway.server(ports, KEY, 0, worker_key=WORKER, **options)))
         self.port = api.server_port
         self.gate = api.traffic.gate
+        self.traffic = api.traffic
         self.pool = self.ctx.enter_context(ThreadPoolExecutor(4))
         self.ctx.callback(s.DRAIN.touch)  # release blocked handlers even on assertion failure
 
@@ -79,6 +80,56 @@ class Queuing(unittest.TestCase):
             if time.monotonic() >= end:
                 self.fail(self.gate.snapshot())
             time.sleep(0.01)
+
+    def test_lost_headers_never_replay_post(self):
+        class LostHeaders(Recorder):
+            def do_POST(self):
+                self.server.events.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.close_connection = True
+
+        self.serve(count=2, handler=LostHeaders)
+        raw = body("already accepted")
+        self.assertEqual(self.send(raw)[0], 502)
+        self.assertEqual([item for n in self.nodes for item in n.events], [raw])
+        with self.gate.condition:
+            self.assertTrue(self.gate.condition.wait_for(lambda: not self.gate.running, timeout=2))
+
+    def test_partial_streams_fail_and_split_done_succeeds(self):
+        class Stream(Recorder):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for chunk in self.server.chunks:
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                self.close_connection = True
+
+        self.serve(handler=Stream)
+        first = b'data: {"choices":[]}\r\n\r\n'
+        for chunks in [[first], [first, b""]]:
+            self.nodes[0].chunks = chunks
+            with self.assertRaises(http.client.IncompleteRead):
+                self.send(body("cut"))
+        self.nodes[0].chunks = [first, b"data: [DO", b"NE]\r\n\r\n", b""]
+        self.assertEqual(self.send(body("ok"))[2], first + b"data: [DONE]\r\n\r\n")
+        end = time.monotonic() + 2
+        while (row := self.traffic.snapshot("tp8")["peers"][0])["active"] and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual((row["requests"], row["errors"], row["incomplete"]), (3, 2, 2))
+
+    def test_json_response_is_not_an_interrupted_stream(self):
+        class NonStreaming(Recorder):
+            def do_POST(self):
+                self.server.events.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.reply(b'{"choices":[]}', "application/json")
+
+        self.serve(handler=NonStreaming)
+        raw = json.dumps({"model": rt.MODEL, "stream": False, "max_tokens": 10}).encode()
+        self.assertEqual(self.send(raw), (200, None, b'{"choices":[]}'))
+        self.assertEqual(self.nodes[0].events, [raw])
+        self.assertEqual(self.traffic.snapshot("tp8")["peers"][0]["incomplete"], 0)
 
     def test_queue_preserves_tool_payload_and_sse(self):
         self.serve(queue_limit=1)
@@ -158,13 +209,13 @@ class Queuing(unittest.TestCase):
             with self.subTest(ports=ports, size=size), ExitStack() as held:
                 for _ in range(cap):
                     ticket = held.enter_context(gate.request(False, size, lambda: False))
-                    gate.acquire(ticket, {}, ports, lambda allowed: SimpleNamespace(port=allowed[0]))
+                    gate.acquire(ticket, {"max_tokens": 512}, ports, lambda allowed: SimpleNamespace(port=allowed[0]))
                 snap = gate.snapshot()
                 self.assertEqual(snap["running"], cap)
                 self.assertTrue(all(p["active"] <= 16 for p in snap["pools"].values()) if len(ports) == 2
                                 else snap["running"] <= 64)
                 with self.assertRaises(admission.Rejected) as refused, gate.request(False, size, lambda: False) as extra:
-                    gate.acquire(extra, {}, ports, lambda allowed: SimpleNamespace(port=allowed[0]))
+                    gate.acquire(extra, {"max_tokens": 512}, ports, lambda allowed: SimpleNamespace(port=allowed[0]))
                 self.assertEqual(refused.exception.status, 429)
             self.assertEqual(gate.snapshot()["running"], 0)
 
@@ -190,7 +241,7 @@ class Queuing(unittest.TestCase):
         with ExitStack() as held:
             def acquire():
                 ticket = held.enter_context(gate.request(False, 1, lambda: False))
-                gate.acquire(ticket, {}, (1,), lambda _: SimpleNamespace(port=1))
+                gate.acquire(ticket, {"max_tokens": 512}, (1,), lambda _: SimpleNamespace(port=1))
 
             for _ in range(40):
                 acquire()
@@ -206,12 +257,41 @@ class Queuing(unittest.TestCase):
     def test_reported_slots_can_only_lower_engine_limit(self):
         gate = admission.Admission((1,), 48, 8, 0, 120, 600)
         row = gauge(32*M, 32*M)
-        for free, expected in [(60, 48), (30, 38), (0, 8), (None, 32)]:
+        for free, expected in [(60, 48), (None, 32), (30, 38), (0, 8), (None, 8)]:
             row.update(active_requests=8, free_request_slots=free)
             if free is None:
                 del row["free_request_slots"]
             gate.update(1, row, time.monotonic())
             self.assertEqual(gate.snapshot()["pools"][1]["slots"], expected)
+
+    def test_expired_pressure_cannot_release_queue(self):
+        self.serve(queue_limit=1)
+        port = self.nodes[0].server_port
+        for free, slots in [(0, 64), (32*M, 0), (0, 0)]:
+            row = dict(gauge(32*M, free), free_request_slots=slots)
+            self.gate.update(port, row, time.monotonic())
+            job = self.pool.submit(self.send, body("waiting"))
+            self.pending(1)
+            self.gate.update(port, row, time.monotonic() - 7)
+            pool = self.gate.snapshot()["pools"][port]
+            self.assertFalse(pool["fresh"])
+            self.assertEqual(min(pool["slots"], pool["available"]), 0)
+            self.assertFalse(job.done())
+            self.update(32*M, total=32*M)
+            self.assertEqual(job.result()[0], 200)
+
+    def test_unspecified_output_requires_whole_window(self):
+        self.serve(queue_limit=0)
+        self.update(M, total=2*M)  # less than a full window after the guard
+        payload = json.loads(body("unbounded"))
+        del payload["max_completion_tokens"]
+        for limit in ({}, {"max_tokens": None}, {"max_completion_tokens": None}):
+            raw = json.dumps(payload | limit).encode()
+            self.assertEqual(self.send(raw)[0], 429)
+        self.assertEqual(self.send(body("bounded", 1024))[0], 200)
+        self.update(2*M, total=2*M)
+        self.assertEqual(self.send(raw)[0], 200)
+        self.assertEqual(self.nodes[0].events[-1], raw)
 
     def test_64_short_streams_delivered_exactly_once(self):
         release = threading.Event()

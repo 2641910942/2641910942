@@ -11,8 +11,8 @@ import sys
 import tempfile
 
 import settings
-from runtime import (ROOT, FLARE, GIB, MODEL, REVISION, PORTS, core, inventory,
-                     artifact, export_args, lock, plan, require)
+from runtime import (ROOT, FLARE, GIB, MODEL, REVISION, PORTS, core, gpu_visibility,
+                     artifact, export_args, lock, live_plan, require)
 from sources import UP, ENGINE, FLASH, RECIPES, PIN
 
 REPO = "deepseek-ai/" + MODEL
@@ -125,11 +125,12 @@ def export(mode, cfg):
     out.parent.mkdir(exist_ok=True)
     require(not out.exists() and not out.with_suffix(".json").exists(), "archive old artifact first")
     require(shutil.disk_usage(ROOT).free >= 1600 * GIB, "need 1600 GiB free after weights")
-    instances = plan(mode, *inventory(), cfg)
+    instances = live_plan(mode, cfg)
     sp.run([FLARE, "doctor"], check=True)
     override = ["--capacity", str(spec.concurrency)] if mode == "tp8" else []
     sp.run([sys.executable, FILE.with_name("runtime.py"), "peers", mode, *override], check=True)
-    os.environ.update(HF_HUB_OFFLINE="1", HYPERFLARE_DISABLE_FUSED_MHC_ONESHOT="0" if mode == "tp8" else "1",
+    os.environ.update(CUDA_VISIBLE_DEVICES=gpu_visibility(), HF_HUB_OFFLINE="1",
+                      HYPERFLARE_DISABLE_FUSED_MHC_ONESHOT="0" if mode == "tp8" else "1",
                       B12X_SM120_CONSUMER_PDL="1", B12X_MHC_PDL="1", B12X_SM120_DSMEM_SPLIT="1",
                       B12X_TC_GEMV_DSMEM_SPLIT="1")
     cli = [sys.executable, "-u", str(FILE), "_cli", mode]

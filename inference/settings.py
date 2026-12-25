@@ -81,6 +81,15 @@ def live_gateway():
     return data if isinstance(mode, str) and mode in PORTS else {}
 
 
+def probe_nonce():
+    """Manual maintenance markers never grant permission to run a canary."""
+    try:
+        nonce = DRAIN.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return ""
+    return nonce if re.fullmatch("[0-9a-f]{64}", nonce) else ""
+
+
 def write_atomic(path, text, perm, *, owner=None, durable=True):
     """Prepare permissions before publishing a complete file in the same directory."""
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as tmp:

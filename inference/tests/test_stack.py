@@ -2,6 +2,7 @@ from contextlib import contextmanager, ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import subprocess as sp
@@ -99,6 +100,51 @@ class Planning(unittest.TestCase):
         for mode in rt.PORTS:
             with self.assertRaises(ValueError):
                 rt.plan(mode, group(cards()), [(768, 520), (768, 760)])
+
+    def test_worker_growth_and_numa_margin(self):
+        groups = group(cards())
+        for mode in rt.PORTS:
+            memory = [(768, 730)] * 2
+            with self.assertRaises(ValueError):
+                rt.plan(mode, groups, memory)
+            rt.plan(mode, groups, memory, worker_used=32)
+        with self.assertRaises(ValueError):
+            rt.plan("tp4", groups, [(768, 750), (768, 768)])
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(settings, "CGROUP", Path(tmp)),
+              patch.object(rt, "inventory", return_value=(groups, memory))):
+            with self.assertRaises(ValueError):
+                rt.live_plan("tp8", settings.DEFAULT)
+            stats = Path(tmp) / "memory.stat"
+            stats.write_text(f"anon 0\nfile {32*rt.GIB}\nshmem 0\n")
+            with self.assertRaises(ValueError):
+                rt.live_plan("tp8", settings.DEFAULT)
+            stats.write_text(f"anon {30*rt.GIB}\nshmem {2*rt.GIB}\n")
+            rt.live_plan("tp8", settings.DEFAULT)
+
+    def test_service_and_peers_use_nvml_uuid_order(self):
+        ids = [f"GPU-00000000-0000-0000-0000-{i:012x}" for i in range(8)]
+        pairs = "\n".join(f"{i}, {ids[i]}" for i in reversed(range(8)))
+        seen = []
+
+        def observe(*_args):
+            seen.append(os.environ.get("CUDA_VISIBLE_DEVICES"))
+            return True
+
+        torch = SimpleNamespace(cuda=SimpleNamespace(can_device_access_peer=observe))
+        for mode in rt.PORTS:
+            for action in ("serve", "peers"):
+                with (patch.dict(os.environ), patch.dict(rt.sys.modules, torch=torch),
+                      patch.object(rt.sys, "argv", ["runtime.py", action, mode]),
+                      patch.object(rt, "inventory", return_value=(group(cards()), RAM)),
+                      patch.object(rt, "artifact"), patch.object(rt.sp, "run"),
+                      patch.object(rt.sp, "check_output", return_value=pairs),
+                      patch.object(rt, "supervise", side_effect=observe)):
+                    seen.clear()
+                    rt.main()
+                    self.assertEqual(set(seen), {",".join(ids)})
+        for invalid in [pairs.replace(ids[7], ids[0]), pairs.split("\n", 1)[1]]:
+            with patch.object(rt.sp, "check_output", return_value=invalid), self.assertRaises(ValueError):
+                rt.gpu_visibility()
 
     def test_lock(self):
         with (tempfile.TemporaryDirectory() as home, patch.object(rt, "ROOT", Path(home)),

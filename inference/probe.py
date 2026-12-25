@@ -37,13 +37,16 @@ def ready(ports, key, api=8000, host="127.0.0.1"):
     require(status == 200 and [x["id"] for x in json.loads(body)["data"]] == [MODEL], "wrong API model")
 
 
-def chat(prompt, key, n=128, port=8000, barrier=None, host="127.0.0.1"):
+def chat(prompt, key, n=128, port=8000, barrier=None, host="127.0.0.1", *, maintenance=False):
     conn = http.client.HTTPConnection(host, port, timeout=1800)
     body = json.dumps(dict(model=MODEL, stream=True, max_tokens=n, stream_options={"include_usage": True},
                            messages=[dict(role="user", content=prompt)]), ensure_ascii=False).encode()
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
+    if maintenance:
+        headers["X-HF-Probe"] = settings.probe_nonce()
+        require(headers["X-HF-Probe"], "missing controller maintenance marker")
     if barrier:
         barrier.wait(timeout=30)
     start = time.monotonic()
@@ -82,7 +85,7 @@ def chat(prompt, key, n=128, port=8000, barrier=None, host="127.0.0.1"):
         conn.close()
 
 
-def smoke(mode, key, wait, backends_only=False):
+def smoke(mode, key, wait, backends_only=False, *, maintenance=False):
     host, port_api = access.check_local(access.load()["base"])
     deadline = time.monotonic() + wait
     while True:
@@ -97,7 +100,7 @@ def smoke(mode, key, wait, backends_only=False):
     for port in PORTS[mode]:
         chat(prompt, None, port=port)
     if not backends_only:
-        print("Authenticated SSE OK", mode, chat(prompt, key, port=port_api, host=host))
+        print("Authenticated SSE OK", mode, chat(prompt, key, port=port_api, host=host, maintenance=maintenance))
 
 
 def sample_load(mode, jobs, started):
@@ -140,6 +143,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=PORTS)
     ap.add_argument("--backends-only", action="store_true")
+    ap.add_argument("--maintenance-probe", action="store_true")
     ap.add_argument("--wait", type=int, default=0)
     ap.add_argument("--corpus", type=Path)
     ap.add_argument("--concurrency", type=int, choices=[1, 4, 8, 16, 24, 32, 40, 48, 56, 64], default=1)
@@ -153,4 +157,4 @@ if __name__ == "__main__":
         for phase in ("first", "repeat"):
             batch(args.mode, key, args.concurrency, corpus, args.run_id, phase)
     else:
-        smoke(args.mode, key, args.wait, args.backends_only)
+        smoke(args.mode, key, args.wait, args.backends_only, maintenance=args.maintenance_probe)

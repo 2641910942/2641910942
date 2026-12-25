@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import secrets
 import stat
 import subprocess as sp
 import time
@@ -28,9 +29,10 @@ def artifact(mode, cfg):
     run("runuser", "-u", "hf", "--", "/usr/bin/python3", "-B", "runtime.py", "artifact", mode, *override)
 
 
-def check(mode, wait=False):
+def check(mode, wait=False, *, maintenance=False):
     run("runuser", "-u", "hf-api", "--", "/usr/bin/python3", "-B", "probe.py", mode,
-        *(["--backends-only", "--wait", "1200"] if wait else []))
+        *(["--backends-only", "--wait", "1200"] if wait else []),
+        *(["--maintenance-probe"] if maintenance else []))
 
 
 def workers(cfg):
@@ -50,25 +52,37 @@ def workers(cfg):
         raise RuntimeError("资源组实际配额与申请值不同")
 
 
+class RecoveryError(RuntimeError):
+    """The prior configuration could not be verified. Keep the maintenance barrier."""
+
+
 @contextmanager
 def paused():
-    # The marker may belong to a manual maintenance window. Never take it over.
+    # Never replace another maintenance marker, including one installed during recovery.
     with s.DRAIN.open("x") as marker:
+        release = True
         try:
+            os.fchown(marker.fileno(), -1, access.KEY.stat().st_gid)
+            os.fchmod(marker.fileno(), 0o640)
+            marker.write(secrets.token_hex(32))
+            marker.flush()
+            os.fsync(marker.fileno())
             yield
+        except RecoveryError:
+            release = False
+            # Revoke the local probe permission but leave admission closed.
+            marker.truncate(0)
+            raise
         finally:
-            if s.DRAIN.exists() and os.path.samestat(s.DRAIN.stat(), os.fstat(marker.fileno())):
+            if release and s.DRAIN.exists() and os.path.samestat(s.DRAIN.stat(), os.fstat(marker.fileno())):
                 s.DRAIN.unlink()
 
 
-def drain(mode, *, recovering=False):
+def drain(mode):
     started = time.time()
     for _ in range(90):
         time.sleep(1)
         live = s.live_gateway()
-        if recovering and not live:
-            # A failed new gateway cannot report a drain. Still restore the old one.
-            return
         if live.get("mode") == mode and live["time"] >= started + 1 and live.get("active") == 0:
             return
     raise RuntimeError("等待在途请求结束超时")
@@ -128,29 +142,22 @@ def start(mode, full=True):
         verify_launch(mode, cfg)
 
 
-def deploy(source, target, save, restore, *, restart, full, success):
-    """Use the same drain, verification and rollback sequence for model and API changes."""
+def deploy(source, target, save, restore, *, restart, full, success, backup=None):
+    """Keep the barrier from the first drain through the final authenticated SSE."""
+    if backup is None:
+        backup = (s.ACTIVE.with_name("rollback.json"), {"config": s.load()})
+    path, previous = backup
+    if path.exists():
+        raise RecoveryError("请先检查上次变更的恢复文件")
     if restart:
         check(source)
         result("running", "暂停接入，等待在途请求结束")
     guard = paused if restart else nullcontext
-
-    def rollback():
-        # Status reporting must never prevent a rollback.
-        with suppress(OSError):
-            result("running", "应用失败，正在恢复原配置")
-        try:
-            if restart:
-                stop(target, full)
-        finally:
-            restore()
-        if restart:
-            start(source, full)
-
     failed = False
     with guard():
         if restart:
             drain(source)
+        s.write_json(path, dict(previous, source=source, target=target), 0o600)
         try:
             if restart:
                 stop(source, full)
@@ -158,21 +165,24 @@ def deploy(source, target, save, restore, *, restart, full, success):
             if restart:
                 result("running", "正在验证进程、网关与流式推理")
                 start(target, full)
+                check(target, maintenance=True)
         except Exception:
-            # Keep maintenance in place until the previous service is ready.
-            rollback()
             failed = True
-    if restart and not failed:
-        try:
-            check(target)
-        except Exception:
-            with paused():
-                drain(target, recovering=True)
-                rollback()
-            failed = True
+            with suppress(OSError):
+                result("running", "应用失败，正在恢复原配置")
+            try:
+                try:
+                    if restart:
+                        stop(target, full)
+                finally:
+                    restore()
+                if restart:
+                    start(source, full)
+                    check(source, maintenance=True)
+            except Exception as exc:
+                raise RecoveryError("原配置未通过恢复验证，已保留恢复文件，请人工检查") from exc
+        path.unlink()
     if failed:
-        if restart:
-            check(source)
         result("failed", "应用失败，已恢复原配置并通过检查")
     else:
         result("ok", success)
@@ -254,7 +264,13 @@ def apply_access(req, live):
     if not rebind:
         return hot_update(live, client_keys.identity(new, secret, rows),
                           lambda: save(new, secret), lambda: save(old, previous))
+    # A combined rebind + rotation needs the previous primary during disaster
+    # recovery. Keep it only in the root-only snapshot inside the secrets directory.
+    snapshot = {"access": old}
+    if rotate:
+        snapshot["primary"] = previous
     deploy(mode, mode, lambda: save(new, secret), lambda: save(old, previous),
+           backup=(access.KEY.with_name("rollback.json"), snapshot),
            restart=True, full=False, success="主机已生效 · 网关地址、密钥指纹、鉴权与 SSE 均已验证")
 
 
@@ -316,6 +332,9 @@ def main():
                 if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
                     raise ValueError("无效文件")
                 apply(json.loads(job.read(4096)))
+    except RecoveryError as exc:
+        result("failed", str(exc))
+        raise
     except (ValueError, KeyError, TypeError):
         result("failed", "参数检查未通过，请检查当前配置、密钥是否重复及资源余量")
     except Exception as exc:

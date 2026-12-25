@@ -107,11 +107,36 @@ def inventory():
     return groups, memory
 
 
-def plan(mode, groups, memory, config=None):
+def gpu_visibility():
+    """Make CUDA ordinals match the NVML indices used by placement, even on mixed PCI trees."""
+    pairs = sp.check_output(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+                            text=True, timeout=30)
+    rows = list(csv.reader(pairs.splitlines(), skipinitialspace=True))
+    uuids = {int(i): value.strip() for i, value in rows}
+    require(len(rows) == 8 and set(uuids) == set(range(8)) and len(set(uuids.values())) == 8
+            and all(re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value)
+                    for value in uuids.values()), "Missing or ambiguous GPU UUID mapping")
+    return ",".join(uuids[i] for i in range(8))
+
+
+def live_plan(mode, cfg):
+    groups, memory = inventory()
+    # File cache is already counted as reclaimable in inventory. Only credit
+    # memory that was actually subtracted from the free+file estimate.
+    try:
+        stat = dict(line.split() for line in (settings.CGROUP / "memory.stat").read_text().splitlines())
+        used = (int(stat["anon"]) + int(stat["shmem"])) / GIB
+    except (OSError, KeyError, ValueError):
+        used = 0
+    return plan(mode, groups, memory, cfg, worker_used=used)
+
+
+def plan(mode, groups, memory, config=None, *, worker_used=0):
     cfg = settings.DEFAULT if config is None else config
     nominal = 2 * min(m[0] for m in memory)
     settings.check_budget(mode, cfg, nominal)
     margin = settings.HEADROOM[mode]
+    growth = max(0, cfg["ram"] - max(0, worker_used))
     tune = cfg[mode]
     spec = settings.profile(mode, cfg)
     options = dict(prefix_cache_memory_gib=tune["cache"], gpu_memory_reserve_gib=tune["reserve"],
@@ -120,11 +145,12 @@ def plan(mode, groups, memory, config=None):
     ram = min(min(m) for m in memory)
     if mode == "tp4":
         require(all(len(g.split(",")) == 4 for g in groups), "TP4 requires four local cards per node")
+        # The worker slice has no NUMA binding. Either socket can absorb all growth.
         return build_tf500_pair(gpus_a=groups[0], gpus_b=groups[1], socket_ram_gib=ram,
-                                min_socket_headroom_gib=margin // 2, per_instance_concurrency=spec.concurrency,
+                                min_socket_headroom_gib=margin // 2 + growth, per_instance_concurrency=spec.concurrency,
                                 mtp_token_budget=spec.mtp_budget, **options)
     return (build_tp8_instance(gpus=",".join(filter(None, groups)), host_ram_gib=2 * ram,
-                               min_host_headroom_gib=margin, max_concurrency=spec.concurrency,
+                               min_host_headroom_gib=margin + growth, max_concurrency=spec.concurrency,
                                mtp_token_budget=spec.mtp_budget, **options),)
 
 
@@ -210,16 +236,13 @@ def main():
         instances = plan(mode, ["0,1,2,3", "4,5,6,7"], [(768, 768)] * 2, cfg)
         print("After worker budget, estimated free GiB:", settings.budget(mode, cfg))
     else:
-        instances = plan(mode, *inventory(), cfg)
+        instances = live_plan(mode, cfg)
     cmds = commands(mode, instances)
     for i, cmd in zip(instances, cmds, strict=True):
         print(f"planned {i.planned_ram_gib} GiB, remaining {i.projected_free_ram_gib} GiB")
         print(shlex.join(cmd), flush=True)
     if args.action == "peers":
-        # Explicit NVML UUID ordering avoids confusing CUDA ordinal order with nvidia-smi.
-        pairs = sp.check_output(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"], text=True)
-        uuids = dict(csv.reader(pairs.splitlines(), skipinitialspace=True))
-        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(uuids[str(i)] for i in range(8))
+        os.environ["CUDA_VISIBLE_DEVICES"] = gpu_visibility()
         import torch
         for i in instances:
             gpus = [int(x) for x in i.gpus.split(",")]
@@ -229,6 +252,7 @@ def main():
     if args.action == "serve":
         artifact(mode, cfg, instances[0].gpus)
         sp.run([FLARE, "doctor"], check=True)
+        os.environ["CUDA_VISIBLE_DEVICES"] = gpu_visibility()
         supervise(cmds)
 
 

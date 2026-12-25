@@ -62,6 +62,9 @@ class Tuning(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
+        primary = self.tmp / "api.key"
+        primary.touch(mode=0o640)
+        self.enterContext(patch.object(controller.access, "KEY", primary))
         for k in ("ACTIVE", "LIVE", "JOB", "DRAIN", "RESULT"):
             ctx = patch.object(s, k, self.tmp / k)
             ctx.start()
@@ -234,6 +237,46 @@ class Tuning(unittest.TestCase):
         self.assertEqual(s.load(), self.before)
         self.assertFalse(s.DRAIN.exists())
         self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
+
+    def test_failed_sse_rolls_back_without_a_second_drain(self):
+        req = dict(mode="tp8", source="tp8", config=self.config, before=self.before, at=time.time())
+        backup = s.ACTIVE.with_name("rollback.json")
+        checks = []
+        snapshots = []
+
+        def verify(mode, *, maintenance=False):
+            checks.append((maintenance, s.DRAIN.exists()))
+            if len(checks) == 2:
+                snapshots.append((s.read_json(backup)["config"], backup.stat().st_mode & 0o777))
+                raise RuntimeError("target stream failed")
+
+        with (patch.object(controller, "host", return_value={"total": 1536, "workers": 8}),
+              patch.object(controller, "artifact"), patch.object(controller, "stop"),
+              patch.object(controller, "start"), patch.object(controller, "check", side_effect=verify),
+              patch.object(controller, "drain", side_effect=[None, RuntimeError("timeout")]) as drain):
+            controller.apply(req)
+        drain.assert_called_once_with("tp8")
+        self.assertEqual(snapshots, [(self.before, 0o600)])
+        self.assertEqual(checks, [(False, False), (True, True), (True, True)])
+        self.assertEqual(s.load(), self.before)
+        self.assertFalse(s.DRAIN.exists() or backup.exists())
+        self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
+
+    def test_recovery_failure_preserves_backup_and_blocks_traffic(self):
+        req = dict(mode="tp8", source="tp8", config=self.config, before=self.before, at=time.time())
+        s.write_json(s.JOB, req, 0o600)
+        with (patch.object(s, "ROOT", self.tmp),
+              patch.object(controller, "host", return_value={"total": 1536, "workers": 8}),
+              patch.object(controller, "artifact"), patch.object(controller, "stop"),
+              patch.object(controller, "start"), patch.object(controller, "drain"),
+              patch.object(controller, "check", side_effect=[None, RuntimeError(), RuntimeError()]),
+              self.assertRaises(controller.RecoveryError)):
+            controller.main()
+        self.assertTrue(s.DRAIN.exists())
+        self.assertFalse(s.probe_nonce())
+        self.assertEqual(s.read_json(s.ACTIVE.with_name("rollback.json"))["config"], self.before)
+        self.assertEqual(s.read_json(s.RESULT)["status"], "failed")
+        self.assertIn("恢复", s.read_json(s.RESULT)["message"])
 
     def test_success_and_rollback(self):
         req = dict(mode="tp8", source="tp8", config=self.config, before=self.before, at=time.time())

@@ -179,6 +179,10 @@ def gateway_ui(page):
         assert client not in page.content()
         assert flow.api is original
         assert flow.status(client) == 200
+        flow.collector.latest["online"] = False
+        page.click("#refresh")
+        expect(page.locator("#testAccess")).to_be_disabled()
+        expect(page.locator('[data-op="revoke"]')).to_be_enabled()
         page.click('[data-op="revoke"]')
         with page.expect_response("**/api/access") as response:
             page.click("#saveClient")
@@ -189,6 +193,9 @@ def gateway_ui(page):
         expect(page.locator("#addKey")).to_be_enabled()
         assert flow.api is original
         assert flow.status(client) == 401
+        flow.collector.latest["online"] = True
+        page.click("#refresh")
+        expect(page.locator("#testAccess")).to_be_enabled()
         base = free_base()
         page.fill("#baseUrl", base)
         page.click("#generateKey")

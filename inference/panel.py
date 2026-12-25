@@ -126,7 +126,7 @@ class Collector:
             age = max(0, now - s.JOB.stat().st_mtime)
         except FileNotFoundError:
             age = None
-        return dict(self.latest, access=current, clients=live.get("clients", []), history=points,
+        return dict(self.latest, access=current, accessMode=live.get("mode"), clients=live.get("clients", []), history=points,
                     config=s.load(), job=s.read_json(s.RESULT),
                     maintenance=s.DRAIN.exists(),
                     pending=age is not None, pendingAge=age, stale=now - self.latest.get("time", 0) > 15)
@@ -213,8 +213,13 @@ def server(collector, key, port=8787):
                     raise ValueError("无效请求")
                 req = json.loads(self.rfile.read(length))
                 with submitting:
-                    latest = collector.latest
-                    if not latest.get("online") or time.time() - latest["time"] > 15:
+                    # Credential edits only depend on the live gateway. access_job
+                    # also checks its fresh receipt, mode and configuration revision.
+                    hot = self.path == "/api/access" and (
+                        req["action"] == "keys" or
+                        (req["action"] == "access" and req["access"]["base"] == req["before"]["base"]))
+                    latest = s.live_gateway() if hot else collector.latest
+                    if not latest or (not hot and (not latest.get("online") or time.time() - latest["time"] > 15)):
                         raise ValueError("服务未就绪或数据过期")
                     if s.DRAIN.exists():
                         return self.reply({"error": "主机处于维护状态，请先确认维护进度"}, 409)
