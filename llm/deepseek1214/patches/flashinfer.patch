@@ -1,0 +1,192 @@
+diff --git a/flashinfer/experimental/b12x/comm/pcie/_collective_tuning.py b/flashinfer/experimental/b12x/comm/pcie/_collective_tuning.py
+index a66b824..897674e 100644
+--- a/flashinfer/experimental/b12x/comm/pcie/_collective_tuning.py
++++ b/flashinfer/experimental/b12x/comm/pcie/_collective_tuning.py
+@@ -20,6 +20,7 @@ from b12x.preparation._efficiency import capture_autotune_effort
+ from ._oneshot_transports import _PAYLOAD_READY_TRANSPORTS
+ from ._tuning import (
+     PAIRWISE_THREADS,
++    PAIRWISE_THREAD_CHOICES,
+     PAIRWISE_BLOCKS,
+     pairwise_device,
+     PcieQuery,
+@@ -170,11 +171,11 @@ def _configs(query, device=None):
+         if name in ("dcp_pairwise", "twoshot_pairwise"):
+             block_cap = _resident_block_cap(device, payload["setup"], max_blocks=64)
+             if pairwise_device(device) and PAIRWISE_BLOCKS <= block_cap:
+-                yield CollectiveConfig(
+-                    implementation=name,
+-                    threads=PAIRWISE_THREADS,
+-                    blocks=PAIRWISE_BLOCKS,
+-                )
++                choices = PAIRWISE_THREAD_CHOICES if name == "twoshot_pairwise" else (PAIRWISE_THREADS,)
++                for count_threads in choices:
++                    yield CollectiveConfig(
++                        implementation=name, threads=count_threads, blocks=PAIRWISE_BLOCKS
++                    )
+             continue
+         if name in (
+             "dcp_phased",
+@@ -233,6 +234,55 @@ def _configs(query, device=None):
+                     )
+             continue
+         trimmed_wide = _is_trimmed_wide_plain(call)
++        is_plain_oneshot = (
++            query.world_size in (2, 3, 4, 6, 8, 10)
++            and query.operation == "all_reduce"
++            and call.get("stage_input")
++            and call.get("dtype") in ("float16", "bfloat16")
++            and name in _PLAIN_STAGED_TRANSPORTS
++        )
++        has_twoshot = (
++            "twoshot" in query.alternatives
++            or "twoshot_pairwise" in query.alternatives
++        )
++        if is_plain_oneshot and has_twoshot and int(call["size_packs"]) > 1024:
++            # On non-switch PCIe, twoshot / twoshot_pairwise beats slow oneshot/pull
++            # sweeps, while remote_push_rsag with full (blocks, threads) grid excels on
++            # iommu=pt + RelaxedOrdering TP8 hosts (e.g. b=36, t=512: -17.7% vs b=16, t=256).
++            if name == "remote_push_rsag":
++                from .pcie_oneshot import _MAX_BLOCKS
++
++                pr_max = (
++                    _MAX_BLOCKS
++                    if trimmed_wide
++                    else _payload_ready_max_blocks(name, payload["setup"])
++                )
++                rsag_grids = tuple(
++                    dict.fromkeys(
++                        b for b in (min(blocks, pr_max), 16, 24, 32, pr_max) if b <= pr_max
++                    )
++                )
++                for count_threads in (128, 256, 512):
++                    for count_blocks in rsag_grids:
++                        yield CollectiveConfig(
++                            implementation=name,
++                            threads=count_threads,
++                            blocks=count_blocks,
++                        )
++            elif name == "remote_push_full":
++                from .pcie_oneshot import _MAX_BLOCKS
++
++                pr_max = (
++                    _MAX_BLOCKS
++                    if trimmed_wide
++                    else _payload_ready_max_blocks(name, payload["setup"])
++                )
++                yield CollectiveConfig(
++                    implementation=name, threads=threads, blocks=min(blocks, pr_max)
++                )
++            elif query.default.implementation == name:
++                yield query.default
++            continue
+         if name in _PAYLOAD_READY_TRANSPORTS:
+             from .pcie_oneshot import _MAX_BLOCKS
+
+@@ -264,17 +314,10 @@ def _configs(query, device=None):
+             )
+         else:
+             yield CollectiveConfig(implementation=name, threads=threads, blocks=blocks)
+-        if (
+-            query.world_size in (2, 3, 4, 6, 8, 10)
+-            and query.operation == "all_reduce"
+-            and call.get("stage_input")
+-            and call.get("dtype") in ("float16", "bfloat16")
+-            and name in _PLAIN_STAGED_TRANSPORTS
+-        ):
++        if is_plain_oneshot:
+             from .pcie_oneshot import (
+                 _MAX_BLOCKS,
+                 _TRIMMED_WIDE_GRIDS,
+-                _TRIMMED_WIDE_MIN_BLOCKS,
+             )
+
+             max_blocks = (
+@@ -290,15 +333,12 @@ def _configs(query, device=None):
+                 )
+             if max_blocks not in base_grids:
+                 base_grids = (*base_grids, max_blocks)
+-            units = int(call["size_packs"]) * (2 if name == "tp2_remote_push" else 1)
+-            for count_threads in (32, 64, 128, 256, 512):
+-                derived = min(max_blocks, max(1, -(-units // count_threads)))
+-                grids = (
+-                    (*base_grids, derived)
+-                    if (not trimmed_wide or derived >= _TRIMMED_WIDE_MIN_BLOCKS)
+-                    else base_grids
+-                )
+-                for count_blocks in dict.fromkeys(grids):
++            # For <=16 KiB with twoshot available, skip dead-slow pull/ll sweeps and sweep
++            # compact fixed grids on remote_push_full/remote_push_rsag only.
++            if has_twoshot and name not in ("remote_push_full", "remote_push_rsag"):
++                continue
++            for count_threads in (128, 256, 512):
++                for count_blocks in dict.fromkeys(base_grids):
+                     yield CollectiveConfig(
+                         implementation=name, threads=count_threads, blocks=count_blocks
+                     )
+@@ -327,19 +367,13 @@ def _configs(query, device=None):
+                         implementation=name, threads=count_threads, blocks=count_blocks
+                     )
+         elif name in TWOSHOT_ALTERNATIVES:
+-            from math import prod
+-
+-            packs = prod(call["shape"]) // 8
+-            shard = -(-packs // query.world_size)
++            if name == TWOSHOT_PULL and "twoshot" in query.alternatives:
++                continue
+             ts_cap = _resident_block_cap(device, payload["setup"], max_blocks=64)
+-            base_counts = tuple(c for c in (1, 2, 4, 8, 16, 32, 64) if c <= ts_cap)
+-            for count_threads in (32, 64, 128, 256, 512):
+-                for count in dict.fromkeys(
+-                    (
+-                        *base_counts,
+-                        min(ts_cap, max(1, -(-shard // count_threads))),
+-                    )
+-                ):
++            for count_threads in (128, 256, 512):
++                for count in (1, 2, 4, 8, 16, 32, 64):
++                    if count > ts_cap:
++                        break
+                     yield CollectiveConfig(
+                         implementation=name, threads=count_threads, blocks=count
+                     )
+diff --git a/flashinfer/experimental/b12x/comm/pcie/_tuning.py b/flashinfer/experimental/b12x/comm/pcie/_tuning.py
+index 1cd6918..98db6d3 100644
+--- a/flashinfer/experimental/b12x/comm/pcie/_tuning.py
++++ b/flashinfer/experimental/b12x/comm/pcie/_tuning.py
+@@ -11,6 +11,7 @@ from b12x.preparation import BackendConfig, FrozenMapping, make_fixed_contract
+
+
+ PAIRWISE_THREADS = 128
++PAIRWISE_THREAD_CHOICES = (128, 256, 512)
+ PAIRWISE_BLOCKS = 8
+
+
+@@ -166,12 +167,12 @@ def _validate_query(query: PcieQuery, device) -> None:
+     ):
+         if (
+             query.world_size != 4
+-            or query.call["threads"] != PAIRWISE_THREADS
++            or query.call["threads"] not in PAIRWISE_THREAD_CHOICES
+             or query.call["block_limit"] != PAIRWISE_BLOCKS
+             or query.call["transport"] != "push"
+         ):
+             raise ValueError(
+-                "pairwise two-shot requires TP4 push with eight 128-thread CTAs"
++                "pairwise two-shot requires TP4 push with eight 128/256/512-thread CTAs"
+             )
+     if query.surface.endswith(".lse_reduce_scatter"):
+         transport = query.call.get("payload_schedule", "direct")
+diff --git a/flashinfer/experimental/b12x/comm/pcie/_twoshot_preparation.py b/flashinfer/experimental/b12x/comm/pcie/_twoshot_preparation.py
+index 1fae3fa..45c954f 100644
+--- a/flashinfer/experimental/b12x/comm/pcie/_twoshot_preparation.py
++++ b/flashinfer/experimental/b12x/comm/pcie/_twoshot_preparation.py
+@@ -724,7 +724,7 @@ def plan(
+                 validate_cluster_residency(
+                     launcher,
+                     PAIRWISE_BLOCKS,
+-                    PAIRWISE_THREADS,
++                    int(query.call["threads"]),
+                     PAIRWISE_BLOCKS,
+                     device=runtime.device,
+                 )

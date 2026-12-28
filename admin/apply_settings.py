@@ -25,7 +25,8 @@ def result(status, message):
 
 
 def artifact(mode, cfg):
-    override = ["--capacity", str(cfg["tp8"]["capacity"])] if mode == "tp8" else []
+    override = ["--capacity", str(cfg["tp8"]["capacity"])] if mode == "tp8" else [
+        "--dcp" if cfg["tp4"]["dcp"] else "--no-dcp"]
     run("runuser", "-u", "hf", "--", "/usr/bin/python3", "-B", "-m", "llm.deepseek1214.runtime", "artifact", mode, *override)
 
 
@@ -114,6 +115,9 @@ def verify_launch(mode, cfg, proc=Path("/proc")):
         argv = (proc / child / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
         if len(argv) < 2 or Path(argv[0]).name != "flare" or argv[1] != "run":
             continue
+        expected_core = s.model.DATA / "cores" / s.model.selected_core(mode, cfg)
+        if len(argv) < 3 or argv[2] != str(expected_core):
+            raise RuntimeError("正在运行的核心与选择不匹配")
         if any(argv.count(k) != 1 or argv[argv.index(k)+1] != v for k, v in flags.items()):
             raise RuntimeError("引擎参数不匹配")
         ports.append(int(argv[argv.index("--port")+1]))
@@ -316,7 +320,7 @@ def apply(req):
     if full:
         # Check both the proposed core and the rollback path before draining.
         artifact(target, cfg)
-        if source != target or s.profile(source, old) != s.profile(target, cfg):
+        if s.model.selected_core(source, old) != s.model.selected_core(target, cfg):
             artifact(source, old)
     deploy(source, target, lambda: save(cfg), lambda: save(old), restart=restart, full=full,
            success="主机已生效 · 已验证" + "、".join(checks))

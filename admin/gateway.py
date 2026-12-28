@@ -193,7 +193,7 @@ def server(ports, key, listen=8000, limit=settings.DEFAULT["limit"], *, host="12
             if paused and not canary:
                 return self._send_json(503, {"error": "model maintenance"})
             poll = select.poll()
-            poll.register(self.connection, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
+            poll.register(self.connection, getattr(select, "POLLRDHUP", 0) | select.POLLHUP | select.POLLERR)
             try:
                 with gate.request(self.worker, size, lambda: bool(poll.poll(0)), self.account) as ticket:
                     ticket.probe = canary

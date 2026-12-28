@@ -27,7 +27,7 @@ install -m 0640 llm/deepseek1214/ops/build.toml "$HOME/build/pyproject.toml"
 )
 py="$HOME/build/.venv/bin/python"
 uv pip install --python "$py" --no-sources --no-deps -e "$HOME/src/engine"
-"$py" -m llm.deepseek1214.prepare validate tp4
+"$py" -m llm.deepseek1214.prepare validate tp4 --no-dcp
 for capacity in 32 48 64; do
     "$py" -m llm.deepseek1214.prepare validate tp8 --capacity "$capacity"
 done

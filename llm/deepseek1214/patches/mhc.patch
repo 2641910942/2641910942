@@ -1,0 +1,14 @@
+diff --git a/hyperflare_recipes/components/mhc_overlap.py b/hyperflare_recipes/components/mhc_overlap.py
+index 33408ed..5d752f4 100644
+--- a/hyperflare_recipes/components/mhc_overlap.py
++++ b/hyperflare_recipes/components/mhc_overlap.py
+@@ -919,6 +919,9 @@ def supports_fused_mhc_allreduce(
+     device: torch.device | None = None,
+ ) -> bool:
+     """Return True when fused AllReduce + mHC post-Y RMSNorm fits (PCIe Lamport or RoCE one-shot)."""
++    import os
++    if os.environ.get("HYPERFLARE_DISABLE_FUSED_MHC_ONESHOT", "1") == "1":
++        return False
+     if _is_roce_fused_mhc_runtime(runtime):
+         runtime_device = getattr(runtime, "device", None)
+         target_device = device if device is not None else runtime_device

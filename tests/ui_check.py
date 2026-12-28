@@ -47,6 +47,10 @@ def demo(page):
         page.click('[data-mode="tp4"]')
         assert "32 路" in page.inner_text("#budget")
         assert not page.locator("#capacity").count()
+        assert page.input_value("#tp4Dcp") == "off"
+        page.select_option("#tp4Dcp", "on")
+        assert "DCP" in page.inner_text("#budget")
+        page.select_option("#tp4Dcp", "off")
         page.click('[data-mode="tp8"]')
         page.select_option("#capacity", "64")
         page.fill("#ram", "128")

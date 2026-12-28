@@ -11,8 +11,9 @@ import sys
 import tempfile
 
 from admin import settings
-from llm.deepseek1214.runtime import (ROOT, FLARE, GIB, MODEL, REVISION, PORTS, core, gpu_visibility,
+from llm.deepseek1214.runtime import (ROOT, FLARE, GIB, MODEL, REVISION, PORTS, configured_core, gpu_visibility,
                      artifact, export_args, lock, live_plan, require)
+from llm.deepseek1214 import sources
 from llm.deepseek1214.sources import UP, ENGINE, FLASH, RECIPES, PIN
 
 REPO = "deepseek-ai/" + MODEL
@@ -28,6 +29,7 @@ def recipe(mode, src):
     # Both original wrappers assume checkpoints[0]. Select the registered 1214 entry by identity.
     (ckpt,) = [c for c in RECIPE.checkpoints if c.repository == REPO and c.revision == REVISION]
     require(ckpt.alias == ALIAS and ckpt.architecture == "DeepseekV41ForCausalLM", "wrong checkpoint")
+    require(int(mode[-1]) in RECIPE.ranks, "Missing native rank table before applying wrapper defaults")
     base = build_recipe() if mode == "tp4" else build_tp8_recipe()
     return replace(base, checkpoints=(replace(ckpt, served_model_name=MODEL),), served_model_name=MODEL)
 
@@ -43,8 +45,21 @@ def validate(mode, src, cfg):
     selected = resolve(ALIAS, HUB, recipes=(r,))
     require(selected.checkpoint.repository == REPO and selected.checkpoint.revision == REVISION
             and rank in r.ranks and len(r.checkpoints) == 1, "recipe mismatch")
-    params = resolve_parameters(selected, args, Configuration.load(None))
+    params = resolve_parameters(selected, args, Configuration.load(None), world_size=rank)
     require(params.max_concurrency == settings.profile(mode, cfg).concurrency, "wrong concurrency")
+    require(params.effective_dcp_degree(rank) == (4 if cfg[mode].get("dcp") else 1), "wrong DCP degree")
+    require(params.row_shard_prefill and params.row_shard_attention == (rank == 8), "wrong row sharding")
+    # Ignition maps the CLI choice "native" to an unset scale encoding.
+    require(params.expert_scale_compression.encoding == (None if rank == 8 else "csf"), "wrong scale format")
+    # Offline sizing is only a contract check with the documented SM120 fixture.
+    # Never substitute these samples for live_plan() or the actual export.
+    from ignition import planning
+    from ignition.cli.preparation import explicit_flags_from_args
+    devices = tuple(planning.Gpu(i, "RTX PRO 6000D", f"sample-{i}", 85500 << 20, 85000 << 20, (12, 0))
+                    for i in range(rank))
+    plan = planning.plan(r, selected.checkpoint, devices, selected=tuple(range(rank)),
+                         parameters=params, explicit_flags=explicit_flags_from_args(args))
+    require(plan.fits and plan.world_size == rank and plan.pages > 0, "SM120 fixture rejected")
     print(mode, selected.checkpoint.repository, selected.checkpoint.revision, params.max_concurrency)
 
 
@@ -166,10 +181,12 @@ def run_cli(mode, argv):
 
 def export(mode, cfg):
     spec = settings.profile(mode, cfg)
-    out = core(mode, spec.concurrency)
+    out = configured_core(mode, cfg)
     out.parent.mkdir(exist_ok=True)
     require(not out.exists() and not out.with_suffix(".json").exists(), "archive old artifact first")
     require(shutil.disk_usage(ROOT).free >= 1600 * GIB, "need 1600 GiB free after weights")
+    sources.prepare(ROOT / "src", verify=True)
+    validate(mode, ROOT / "src", cfg)
     instances = live_plan(mode, cfg)
     sp.run([FLARE, "doctor"], check=True)
     override = ["--capacity", str(spec.concurrency)] if mode == "tp8" else []
@@ -195,7 +212,8 @@ def export(mode, cfg):
         sp.run(cli + ["convert", str(entries[0]), "--form", "packed", "--output", str(packed)], check=True)
         require(packed.is_file() and packed.stat().st_size > 400 * GIB, "missing or undersized core")
         receipt = dict(model=MODEL, revision=REVISION, mode=mode, args=args, engine=ENGINE,
-                       recipes=RECIPES, flash=FLASH, upstream=PIN, sha256=sha(packed),
+                       recipes=RECIPES, flash=FLASH, upstream=PIN, patches=sources.patch_ids(mode),
+                       sha256=sha(packed),
                        bytes=packed.stat().st_size, mtime_ns=packed.stat().st_mtime_ns)
         packed.rename(out)
         out.with_suffix(".json").write_text(json.dumps(receipt, indent=2) + "\n")
@@ -213,7 +231,10 @@ if __name__ == "__main__":
     ap.add_argument("--manifest", type=Path)
     ap.add_argument("--src", type=Path, default=ROOT / "src", help="offline validation only")
     ap.add_argument("--capacity", type=int, choices=settings.TP8)
+    ap.add_argument("--dcp", action=argparse.BooleanOptionalAction)
     a = ap.parse_args()
+    if a.dcp is not None and (a.action == "download" or a.mode != "tp4"):
+        ap.error("--dcp/--no-dcp only applies to TP4 export, verify and validate")
     if (a.import_dir and a.action != "download") or (a.manifest and not a.import_dir):
         ap.error("--import-dir is for download only, --manifest requires --import-dir")
     if a.capacity is not None and (a.action == "download" or a.mode != "tp8"):
@@ -221,7 +242,7 @@ if __name__ == "__main__":
     if a.action != "download" and not a.mode:
         ap.error("mode required")
     if a.action != "download":
-        cfg = settings.for_capacity(a.mode, a.capacity)
+        cfg = settings.for_capacity(a.mode, a.capacity, dcp=a.dcp)
     if a.action == "validate":
         validate(a.mode, a.src, cfg)
     else:
@@ -229,7 +250,7 @@ if __name__ == "__main__":
         with lock():
             if a.action == "verify":
                 artifact(a.mode, cfg)
-                path = core(a.mode, settings.profile(a.mode, cfg).concurrency)
+                path = configured_core(a.mode, cfg)
                 require(sha(path) == json.loads(path.with_suffix(".json").read_text())["sha256"],
                         "core digest mismatch")
                 print("Core SHA-256 OK")

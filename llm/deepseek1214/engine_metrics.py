@@ -1,4 +1,5 @@
 """Read selected gauges and counters from a loopback inference backend."""
+from decimal import Decimal
 import http.client
 import re
 
@@ -22,4 +23,12 @@ def metrics(port):
 
 
 def parse(text):
-    return {k: int(v) for k, v in re.findall(r"^flare_(\w+)\s+(\d+)$", text, re.M) if k in FIELDS}
+    # These are global counters and gauges. A labelled series is not a total.
+    values = {}
+    for key, raw in re.findall(r"^flare_(\w+)[ \t]+([0-9]{1,20}(?:\.[0-9]{1,20})?(?:[eE][+-]?[0-9]{1,3})?)[ \t]*\r?$",
+                               text, re.M):
+        if key in FIELDS:
+            value = Decimal(raw)
+            if value <= 2**64 - 1 and value == value.to_integral_value():
+                values[key] = int(value)
+    return values

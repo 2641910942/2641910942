@@ -381,7 +381,7 @@ function gatewayLimit(mode, settings) {
 }
 let config = {
   tp8: { capacity: 64, cache: 1024, reserve: 4.5, policy: "balanced" },
-  tp4: { cache: 384, reserve: 2, policy: "balanced" },
+  tp4: { dcp: false, cache: 384, reserve: 2, policy: "balanced" },
   ram: 32,
   cpu: 16,
   jobs: 8,
@@ -1206,7 +1206,7 @@ function renderControls() {
     (four ? "on" : "") +
     '">双 TP4</button></div>' +
     (four
-      ? '<p class="note">两组各 16 路，独立计算 KV 余量。</p>'
+      ? '<label><div class="wide">双 TP4 核心<select id="tp4Dcp"><option value="off">标准 · 每组 16 路</option><option value="on">DCP 四卡分片 · 实验性</option></select></div></label><p class="note" style="margin-bottom:15px">每组独立计算 KV 余量。切换 DCP 前需单独导出并验证核心。</p>'
       : '<label><div class="wide">TP8 核心规格<select id="capacity"><option value="64">64 路</option><option value="48">48 路</option><option value="32">32 路</option></select></div></label><p class="note" style="margin-bottom:15px">切换前须导出对应核心。只调并发时请用网关滑块。</p>') +
     slider("主机前缀 KV 缓存" + (four ? "（每组）" : ""), "cache", c.cache, 64, four ? 384 : 1024, 32, "GiB") +
     slider("每卡显存预留", "reserve", c.reserve, 1, 8, 0.5, "GiB") +
@@ -1232,7 +1232,13 @@ function renderControls() {
     slider("普通请求等待上限", "apiWait", draft.apiWait, 1, 600, 1, "秒") +
     slider("数字员工等待上限", "workerWait", draft.workerWait, 1, 1800, 1, "秒") +
     '<p class="note">保留 1M 窗口。实际放行受核心规格、网关目标和 KV 余量共同限制。等候数设为 0 时，超限直接返回 429。更改后需重启网关。</p></section></div></div>';
-  if (!four) {
+  if (four) {
+    $("tp4Dcp").value = c.dcp ? "on" : "off";
+    $("tp4Dcp").onchange = () => {
+      c.dcp = $("tp4Dcp").value === "on";
+      budget();
+    };
+  } else {
     $("capacity").value = c.capacity;
     $("capacity").onchange = () => {
       c.capacity = Number($("capacity").value);
@@ -1297,6 +1303,8 @@ function budget() {
     ["jobs", "limit", "queueLimit", "apiWait", "workerWait"].some((field) => draft[field] !== base[field]);
   const text = restart ? "需要重启推理引擎与网关" : gatewayRestart ? "需要重启 API 网关" : "仅更新 Docker 资源组";
   const changes = [];
+  if (mode === "tp4" && c.dcp !== base.tp4.dcp)
+    changes.push(c.dcp ? "TP4 核心　标准 → DCP 四卡分片" : "TP4 核心　DCP 四卡分片 → 标准");
   if (mode !== origin) changes.push("模式　" + origin + " → " + mode);
   for (const [p, k] of Object.entries({
     capacity: "TP8 核心规格",

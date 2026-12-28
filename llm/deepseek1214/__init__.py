@@ -25,7 +25,7 @@ TP8 = {p.concurrency: p for p in (
 )}
 DEFAULT = {
     "tp8": {"capacity": 64, "cache": 1024, "reserve": 4.5, "policy": "balanced"},
-    "tp4": {"cache": 384, "reserve": 2, "policy": "balanced"},
+    "tp4": {"dcp": False, "cache": 384, "reserve": 2, "policy": "balanced"},
 }
 
 
@@ -34,6 +34,8 @@ def validate(cfg):
         item = cfg[mode]
         if not isinstance(item, dict) or item.keys() != DEFAULT[mode].keys():
             raise ValueError("实例配置无效")
+        if mode == "tp4" and type(item["dcp"]) is not bool:
+            raise ValueError("TP4 DCP 需使用布尔值")
         if mode == "tp8" and (type(item["capacity"]) is not int or item["capacity"] not in TP8):
             raise ValueError("TP8 核心并发规格应为 32、48 或 64")
         cache, reserve = item["cache"], item["reserve"]
@@ -43,6 +45,22 @@ def validate(cfg):
             raise ValueError("显存预留需在 1 至 8 GiB 之间，步进 0.5 GiB")
         if item["policy"] not in ("balanced", "throughput"):
             raise ValueError("未知调度策略")
+
+
+def core_name(mode, capacity=None, *, dcp=False):
+    if mode not in PORTS or (dcp and mode != "tp4"):
+        raise ValueError("DCP 仅适用于双 TP4")
+    suffix = "-dcp4" if dcp else ""
+    if mode == "tp8":
+        capacity = DEFAULT["tp8"]["capacity"] if capacity is None else capacity
+        if capacity not in TP8:
+            raise ValueError("Unknown TP8 profile")
+        suffix = f"-c{capacity}" if capacity != 32 else ""
+    return f"{MODEL}-{mode}{suffix}.safetensors"
+
+
+def selected_core(mode, cfg):
+    return core_name(mode, cfg[mode].get("capacity"), dcp=cfg[mode].get("dcp", False))
 
 
 def memory_gib(mode, cfg):

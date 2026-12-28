@@ -8,13 +8,17 @@ case "$mode" in
     tp8) other=tp4 ;;
     *) exit 2 ;;
 esac
-override=()
+preview=("${action#--}" "$mode")
 if (( $# > 2 )); then
-    [[ $# == 3 && $mode == tp8 && $action =~ ^--(plan|check)$ && $3 =~ ^(32|48|64)$ ]] || exit 2
-    override=(--capacity "$3")
+    [[ $# == 3 && $action =~ ^--(plan|check)$ ]] || exit 2
+    case "$mode:$3" in
+        tp8:32|tp8:48|tp8:64) preview+=(--capacity "$3") ;;
+        tp4:--dcp|tp4:--no-dcp) preview+=("$3") ;;
+        *) exit 2 ;;
+    esac
 fi
 case "$action" in
-    --plan|--check) exec python3 -B -m llm.deepseek1214.runtime "${action#--}" "$mode" "${override[@]}" ;;
+    --plan|--check) exec python3 -B -m llm.deepseek1214.runtime "${preview[@]}" ;;
     --start|--switch|--stop|--status) ;;
     *) echo 'Use --plan, --check, --start, --switch, --stop or --status' >&2; exit 2 ;;
 esac

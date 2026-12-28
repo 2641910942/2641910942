@@ -16,8 +16,8 @@ from contextlib import contextmanager
 
 from admin import settings
 from admin.settings import GIB
-from llm.deepseek1214 import DATA, MODEL, PORTS, REVISION
-from llm.deepseek1214.sources import UP, ENGINE, RECIPES, FLASH, PIN
+from llm.deepseek1214 import DATA, MODEL, PORTS, REVISION, core_name, selected_core
+from llm.deepseek1214.sources import UP, ENGINE, RECIPES, FLASH, PIN, patch_ids
 
 sys.path.insert(0, str(UP))
 from hyperflare_86kd.ram_offload import build_tf500_pair, build_tp8_instance
@@ -31,24 +31,26 @@ def require(test, message):
         raise ValueError(message)
 
 
-def core(mode, capacity=None):
-    if mode == "tp8":
-        capacity = settings.DEFAULT["tp8"]["capacity"] if capacity is None else capacity
-        require(capacity in settings.TP8, "Unknown TP8 profile")
-    suffix = f"-c{capacity}" if mode == "tp8" and capacity != 32 else ""
-    return ROOT / "cores" / f"{MODEL}-{mode}{suffix}.safetensors"
+def core(mode, capacity=None, *, dcp=False):
+    return ROOT / "cores" / core_name(mode, capacity, dcp=dcp)
+
+
+def configured_core(mode, cfg):
+    return ROOT / "cores" / selected_core(mode, cfg)
 
 
 def export_args(mode, gpus, cfg=None):
-    spec = settings.profile(mode, settings.DEFAULT if cfg is None else cfg)
+    cfg = settings.DEFAULT if cfg is None else cfg
+    spec = settings.profile(mode, cfg)
     eight = mode == "tp8"
+    flags = ["--row-shard-attention"] if eight else (["--dcp"] if cfg[mode]["dcp"] else [])
     return ["export", MODEL.lower(), "--gpus", gpus, "--max-concurrency", str(spec.concurrency),
             "--image-concurrency", "8" if eight else "4", "--prefill-chunk-size", "16384" if eight else "4096",
             "--mtp-draft-tokens", "7", "--speculative-token-capacity", str(spec.speculative_tokens),
             "--speculative-graph-budget", str(spec.graph_budget), "--mla-compute-mode", "bf16",
             "--expert-scale-compression", "native" if eight else "csf", "--draft-head-quantization", "nvfp4",
             "--markov-head-quantization", "fp8", "--vocabulary-parallel-sampling", "--autotune-effort", "default",
-            "--row-shard-prefill", "--packed-prefill"] + (["--row-shard-attention"] if eight else [])
+            "--row-shard-prefill", "--packed-prefill"] + flags
 
 
 def parse_cards(output, node_for, *, idle=True):
@@ -145,9 +147,10 @@ def plan(mode, groups, memory, config=None, *, worker_used=0):
                                mtp_token_budget=spec.mtp_budget, **options),)
 
 
-def commands(mode, instances):
+def commands(mode, instances, cfg=None):
+    dcp = mode == "tp4" and cfg is not None and cfg["tp4"]["dcp"]
     return [i.numactl_prefix() + [str(FLARE)] + i.flare_args(
-        str(core(mode, i.max_concurrency)), host="127.0.0.1", served_model_name=MODEL, bypass_performance_check=False
+        str(core(mode, i.max_concurrency, dcp=dcp)), host="127.0.0.1", served_model_name=MODEL, bypass_performance_check=False
     ) for i in instances]
 
 
@@ -192,11 +195,11 @@ def supervise(argv):
 
 def artifact(mode, cfg=None, gpus=None):
     cfg = settings.load() if cfg is None else cfg
-    path = core(mode, settings.profile(mode, cfg).concurrency)
+    path = configured_core(mode, cfg)
     record = json.loads(path.with_suffix(".json").read_text())
     require(record["mode"] == mode and record["revision"] == REVISION and record["model"] == MODEL and
             (record["engine"], record["recipes"], record["flash"], record["upstream"]) ==
-            (ENGINE, RECIPES, FLASH, PIN) and
+            (ENGINE, RECIPES, FLASH, PIN) and record.get("patches") == patch_ids(mode) and
             record["bytes"] == path.stat().st_size and record["bytes"] > 400 * GIB and
             record["mtime_ns"] == path.stat().st_mtime_ns, "Core missing, incomplete or changed")
     if gpus is None:
@@ -215,11 +218,12 @@ def main():
     ap.add_argument("action", choices=["plan", "check", "serve", "artifact", "peers"])
     ap.add_argument("mode", choices=PORTS)
     ap.add_argument("--capacity", type=int, choices=settings.TP8)
+    ap.add_argument("--dcp", action=argparse.BooleanOptionalAction)
     args = ap.parse_args()
     mode = args.mode
-    if args.action == "serve" and args.capacity is not None:
+    if args.action == "serve" and (args.capacity is not None or args.dcp is not None):
         ap.error("serve must use the shared settings file")
-    cfg = settings.for_capacity(mode, args.capacity)
+    cfg = settings.for_capacity(mode, args.capacity, dcp=args.dcp)
     if args.action == "artifact":
         return artifact(mode, cfg)
     if args.action == "plan":
@@ -228,7 +232,7 @@ def main():
         print("After worker budget, estimated free GiB:", settings.budget(mode, cfg))
     else:
         instances = live_plan(mode, cfg)
-    cmds = commands(mode, instances)
+    cmds = commands(mode, instances, cfg)
     for i, cmd in zip(instances, cmds, strict=True):
         print(f"planned {i.planned_ram_gib} GiB, remaining {i.projected_free_ram_gib} GiB")
         print(shlex.join(cmd), flush=True)

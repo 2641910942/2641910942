@@ -214,6 +214,20 @@ class Tuning(unittest.TestCase):
             self.assertEqual(post(self.config), 409)
             self.assertEqual(json.loads(s.JOB.read_text())["config"], self.config)
 
+    def test_missing_plain_fallback_blocks_dcp_before_drain(self):
+        self.config = copy.deepcopy(self.before)
+        self.config["tp4"]["dcp"] = True
+        s.write_json(s.LIVE, dict(mode="tp4", time=time.time(), peers=[], tcp=1, workers=0, active=0))
+        req = dict(mode="tp4", source="tp4", before=self.before, config=self.config, at=time.time())
+        with (patch.object(controller, "host", return_value={"total": 1536, "workers": 8}),
+              patch.object(controller, "run", side_effect=[None, FileNotFoundError]) as run,
+              patch.object(controller, "deploy") as deploy, self.assertRaises(FileNotFoundError)):
+            controller.apply(req)
+        self.assertEqual([c.args[-1] for c in run.call_args_list], ["--dcp", "--no-dcp"])
+        deploy.assert_not_called()
+        self.assertFalse(s.DRAIN.exists())
+        self.assertEqual(s.load(), self.before)
+
     def test_missing_capacity_never_stops_original_service(self):
         self.config["tp8"]["capacity"] = 48
         req = dict(mode="tp8", source="tp8", config=self.config, before=self.before, at=time.time())

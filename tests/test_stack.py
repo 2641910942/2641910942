@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import subprocess as sp
+import sys
 import tempfile
 import threading
 import unittest
@@ -72,7 +73,7 @@ class Planning(unittest.TestCase):
 
     def test_preflight_checks_export_args_before_switch(self):
         with (tempfile.TemporaryDirectory() as home, patch.object(rt, "ROOT", Path(home)),
-              patch.object(rt, "GIB", 1), patch.object(rt, "FLARE", Path("/bin/true")),
+              patch.object(rt, "GIB", 1), patch.object(rt, "FLARE", Path(sys.executable)),
               patch.object(rt, "placement", return_value=group(cards())) as placement):
             path = rt.core("tp8", 48)
             path.parent.mkdir()
@@ -80,7 +81,7 @@ class Planning(unittest.TestCase):
             cfg = dict(settings.DEFAULT, tp8=dict(settings.DEFAULT["tp8"], capacity=48))
             gpus = ",".join(group(cards()))
             record = dict(mode="tp8", model=rt.MODEL, revision=rt.REVISION, engine=rt.ENGINE, recipes=rt.RECIPES,
-                          flash=rt.FLASH, upstream=rt.PIN, bytes=401, mtime_ns=path.stat().st_mtime_ns)
+                          flash=rt.FLASH, upstream=rt.PIN, patches=rt.patch_ids("tp8"), bytes=401, mtime_ns=path.stat().st_mtime_ns)
             for args in [rt.export_args("tp8", gpus, settings.DEFAULT), rt.export_args("tp8", "0,1,2,3,4,5,6,7", cfg)]:
                 settings.write_json(path.with_suffix(".json"), dict(record, args=args))
                 with self.assertRaisesRegex(ValueError, "Export options"):
@@ -88,6 +89,10 @@ class Planning(unittest.TestCase):
             settings.write_json(path.with_suffix(".json"), dict(record, args=rt.export_args("tp8", gpus, cfg)))
             rt.artifact("tp8", cfg)
             placement.assert_called_with(idle=False)
+            settings.write_json(path.with_suffix(".json"), dict(
+                record, args=rt.export_args("tp8", gpus, cfg), patches={}))
+            with self.assertRaisesRegex(ValueError, "Core missing"):
+                rt.artifact("tp8", cfg)
 
     def test_invalid_inventory(self):
         for data in ("", cards().replace(", 0, 12.0", ", 2049, 12.0"),

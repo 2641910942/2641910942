@@ -162,6 +162,8 @@ def load():
     if not ACTIVE.exists():
         return deepcopy(DEFAULT)
     cfg = json.loads(ACTIVE.read_text())
+    if isinstance(cfg, dict) and isinstance(cfg.get("tp4"), dict):
+        cfg["tp4"].setdefault("dcp", False)
     # Existing installations used an unversioned 32-slot TP8 artifact.
     if isinstance(cfg, dict) and isinstance(cfg.get("tp8"), dict) and "capacity" not in cfg["tp8"]:
         cfg["tp8"]["capacity"] = 32
@@ -170,8 +172,12 @@ def load():
     return validate(cfg)
 
 
-def for_capacity(mode, capacity):
+def for_capacity(mode, capacity, *, dcp=None):
     cfg = load()
+    if dcp is not None:
+        if mode != "tp4" or type(dcp) is not bool:
+            raise ValueError("DCP 仅适用于双 TP4")
+        cfg[mode]["dcp"] = dcp
     if capacity is not None:
         if mode != "tp8" or type(capacity) is not int or capacity not in TP8:
             raise ValueError("Only TP8 supports 32, 48 or 64 slots")
