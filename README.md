@@ -1,5 +1,7 @@
 # 单机推理与多模型控制台
 
+[Material Design 3 控制台](inference/dashboard/README.md#material-design-3-界面) · [下载离线演示](inference/dashboard/index.html)
+
 这台服务器的硬件配置固定为双路 EPYC 9755、1536 GiB 内存和 8 张 RTX PRO 6000D。原有 DeepSeek 1214 服务继续使用 TP8 或双 TP4。面板还可接入本机已部署的其他模型。
 
 - [体验控制台](inference/dashboard/index.html)　下载后直接打开，切换示例模型可查看两种管理范围。
