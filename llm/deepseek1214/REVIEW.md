@@ -1,6 +1,34 @@
 # 代码审查和基准可信度
 
-审查对象是 [hyperflare_86kd 固定提交](https://github.com/a775828b-dot/hyperflare_86kd/tree/ad77e8e28bba2f11c418becb9e89009a6d82ab3e)。范围包括部署、配方、内存预算、路由与基准脚本、原始 JSON，及相关引擎和补丁接口。没有审计完整依赖树、CUDA 内核数值或服务器固件。上游没有随该提交提供独立的顶层 LICENSE。采用 Git 引用、独立适配层，不将上游代码重新授权。正式运营前确认上游工程使用权、模型许可、第三方授权及适用的服务条款。
+审查对象是 [hyperflare_86kd 固定提交](https://github.com/a775828b-dot/hyperflare_86kd/tree/ad77e8e28bba2f11c418becb9e89009a6d82ab3e)。范围包括部署、配方、内存预算、路由与基准脚本、原始 JSON 和相关引擎及补丁接口。没有审计完整依赖树、CUDA 内核数值或服务器固件。上游没有随该提交提供独立的顶层 LICENSE。采用 Git 引用和独立适配层。补丁沿用对应上游来源与授权边界。正式运营前确认上游工程使用权、模型许可、第三方授权及适用的服务条款。
+
+## Hyperflare 0.7.11 架构复核
+
+2026-12-28 从 `main@f1df816` 开始验证。适配分支为 `upgrade/hyperflare-0.7.11`。可用于离线测试和上架验收，合入主线前仍须完成八卡数值与性能验证。
+
+| 构建输入 | 选定版本 | 用途 |
+|---|---|---|
+| [NVIDIA Hyperflare](https://github.com/NVIDIA/hyperflare-inference/releases/tag/v0.7.11) | `bf94837e48ac` | 使用发布版 Ignition、Helios 和 Flare CLI。主线在发布后合入的 [DeepSeek 指定工具修复](https://github.com/NVIDIA/hyperflare-inference/pull/1164)未纳入本次构建 |
+| [Blackwell Recipes](https://github.com/local-inference-lab/hyperflare-blackwell-recipes/tree/2bbdfb347d726d26f37083049ef38ed71ca7cbae) | `2bbdfb347d72` | 使用更名后的仓库。TP4 与 TP8 分别检出同一版本，按模式叠加补丁 |
+| [FlashInfer](https://github.com/local-inference-lab/flashinfer/tree/ac3f26c2aca85d3553d4d68346f24525eb4e7981) | `ac3f26c2aca8` | 固定定制分支的 PCIe 和 b12x 实现 |
+| [86KD 部署包装器](https://github.com/a775828b-dot/hyperflare_86kd/tree/ad77e8e28bba2f11c418becb9e89009a6d82ab3e) | `ad77e8e28bba` | 保持子模块只读，沿用其拓扑、启动和路由逻辑。权重仍为 [1214 固定提交](weights/README.md) |
+
+### 已处理的冲突
+
+1. **补丁失配**。86KD 原补丁在本次 Recipes 和 FlashInfer 提交上均不能直接套用。根据 [86KD 的适配](https://github.com/a775828b-dot/hyperflare_86kd/tree/ad77e8e28bba2f11c418becb9e89009a6d82ab3e/deploy/patches)迁移到 [本站补丁](patches/)。两个模式共用 mHC 开关。保留上游已有的 dense_epilogues 和低 SM 数量下的线程块上限处理。PCIe 调优沿用新版驻留限制，额外测试 TP4 双阶段通信的线程数。TP8 单独放开标准 MXFP4 的八卡路径，保留 288 → 320 对齐，不扩大 DCP、EXL3 或 TrellisMX 的适用范围。
+2. **原校验可误报成功**。包装器会补出八路成本表，只检查包装器和并发数无法证明底层配方支持 TP8。[校验入口](prepare.py)先验证原配方、权重身份和卡数，再把实际分片数传入参数解析，检查行分片、DCP 度数及专家尺度格式。原生尺度在 Ignition 内部对应空编码。离线调用上游规划器检查模拟 SM120 的显存可行性，实机还要重新核验设备。
+3. **同并发核心混用**。标准 TP4 与 DCP 每组都是 16 路。把核心名集中在[模型包](__init__.py)，区分启动路径、命令行及回执。导出前复核源树，回执增加相关补丁摘要。旧配置缺字段时默认关闭 DCP。控制程序在排空前核查新旧核心，启动后核对实际进程加载路径。[回归用例](../../tests/test_panel.py)覆盖缺少回退核心时不进入维护。
+4. **遥测与管理边界**。管理服务继续只读模型配置，无需加载推理库。按端口读取全局计数，接受整数值的科学计数法，排除分标签的重复样本、小数和非有限值。缓存预算继续以引擎回报的槽位和 GPU KV 为准。后台进程不自行下载模型或编译核心。
+
+### 与其他分支的关系
+
+`feature/material-dashboard@aa9cb3a` 也修改了看板与浏览器测试。以 `f1df816` 为共同祖先对交集文件做三方试合并，已消除标题区和测试导航的文本冲突。没有合入该分支。两个多模型原型分支仍基于旧 `inference/` 布局。后续应将注册、只读能力和模型适配接口迁到当前 `admin/` 与 `llm/<模型>/` 结构，避免维护第二套服务入口。现有网关只登记 1214。
+
+### 仍需实机验证
+
+- [DCP 上游验证](https://github.com/local-inference-lab/hyperflare-blackwell-recipes/pull/508)只覆盖部分拓扑。本分支限制为双 TP4 组内四卡分片，默认关闭。离线预览无法证明 b12x 可用。必须在安装完整依赖的环境执行 [DCP 验收](RUNBOOK.md#可选的双-tp4-dcp-验收)，未通过时保留标准 TP4。
+- TP8 的零填充涉及权重、尺度尾部和临时工作区。按设备记录峰值显存、有效 KV、冷暖吞吐、首字 p95 和数值偏差。使用同一权重和请求对照普通问答、指定工具、流式、视觉及长文检索。模拟容量不代表 64 路百万上下文可同时运行。
+- GitHub Actions 验证补丁、四档参数、网关和浏览器。它不执行完整的 CUDA/Rust 构建、真实多卡导出、P2P 和服务切换。尚未上架时禁止根据 CI 结果宣称生产就绪。
 
 ## 企业部署回归检查
 
@@ -27,12 +55,12 @@
 | 上线前必须处理 | upstream/hyperflare_86kd/recipe.py 和 recipe_tp8.py 中的 checkpoints[0] | 原始两套包装器均依赖第一个 checkpoint。TP8 改别名和 served_model_name 并不能证明来源改变。实际实例化原版本得到旧权重来源。当前 prepare.py 用新增 1214 的 Recipes 提交，以仓库名和完整 revision 取唯一项，重新绑定两个配方，限制模型列表、请求和探测结果。 |
 | 上线前必须处理 | upstream/deploy/standalone_4x2_router.py 中的 ApiKeyAuthorizer、main、/health | 默认可绑定所有地址，鉴权可选，空密钥或密钥列表为空可能放行。原健康接口返回 200 时后端仍可能离线。gateway.py 强制私有密钥、默认回环监听、接口白名单，probe.py 逐个直查实例并做鉴权、SSE 和结束标志检查。 |
 | 上线前必须处理 | upstream/deploy/start-hyperflare-tp8.sh 第 27–45 行 | 默认主机 2228 GiB、前缀缓存 1728 GiB、48 并发。按预算需 1964.8 GiB，超出本机 1536 GiB。默认 mem_guard 信任输入容量。本站按节点读取内存，取实际总量和空闲加可回收文件页估算的较小值，用较小节点约束交错分配。 |
-| 高 | upstream/deploy/patches/hyperflare-recipes-sm120-pcie.patch | README 指定的 07fa087d 已包含 d727f9d 的 dense_epilogues 修复，整份补丁实际应用失败。对 0146d370，双 TP4 只引入 mhc_overlap 改动；TP8 独立应用 n64 补丁。两份 Recipes 隔离，独立验证补丁目标树。 |
+| 高 | [固定源与补丁](sources.py) | 新版配方的 mHC、TP8 和 PCIe 实现已变更。构建按模式应用适配补丁并核对源树，检测到异版检出或额外改动时停止。 |
 | 高 | upstream/deploy/export-*.sh 末尾，engine/ignition/cli/serve.py | 从固定绝对路径猜 cache entry，解析失败可退出 0。本站使用引擎明确的 Exported cache entry 输出，检查数量、目录、产物大小，成功后写版本、参数、时间、长度与 SHA-256。启动检查记录和时间大小，完整哈希在验收和维护窗口复查。 |
 | 高 | upstream/deploy/start-hyperflare-4x2.sh，hyperflare_86kd/ram_offload.py | GPU 命令失败可被当作 0，双模式默认锁不一致，生成参数默认绕过平台性能检查。本站使用同一维护锁、拒绝异常读数和忙卡、按 PCI 地址和节点组卡、保留医生检查。锁不约束其他账户启动的作业，需专用主机。 |
 | 高 | engine/pyproject.toml 的 tool.uv.sources | 直接 editable 解析会跟踪 FlashInfer main，与本地源码冲突，已实测到 uv 报 conflicting URLs。本站独立锁定 prepare 依赖和本地源码，再单独以 --no-sources --no-deps 安装 Ignition。Rust 使用引擎的 Cargo.lock。 |
 | 中 | upstream/deploy/tf500_dual_proxy.py 中的 _over、acquire | max_inflight 负责分流，当所有后端繁忙时不构成硬上限。网关在健康实例中先筛选仍有请求额度和 KV 预算的端口，再按前缀亲和路由。新机 TP8 最高 64 路，双 TP4 每组最高 16 路，有界等候，超过容量或超时返回 429。 |
-| 中 | upstream/hyperflare_86kd/recipe_tp8.py 中的 _extend_rank_table，TP8 weights 补丁 | 8 路成本表复用其他 rank 的估计，288→320 改动涉及权重、尺度和 scratch，不能仅凭填零证明所有输出相同。实机记录峰值显存和每卡 KV，使用同一权重对照验证工具、视觉、长文、采样和参考答案。 |
+| 中 | upstream/hyperflare_86kd/recipe_tp8.py 中的 _extend_rank_table，TP8 weights 补丁 | 原包装器缺少 8 路表时会复用其他 rank 的估计，本版要求上游配方直接提供 8 路成本表，288→320 改动涉及权重、尺度和 scratch，不能仅凭填零证明所有输出相同。实机记录峰值显存和每卡 KV，使用同一权重对照验证工具、视觉、长文、采样和参考答案。 |
 | 中 | upstream/bench/run_matrix_hf4x2.py 和 run_matrix_tp8.py | 两阶段使用相同输入，先预填再测热缓存解码。4+4 基准可直连实例，TP8 可经网关。部署决策使用同一网关同一请求集。 |
 
 ## 故障回归清单
@@ -127,11 +155,13 @@ for script in admin/ops/*.sh admin/workers/*.sh llm/deepseek1214/*.sh llm/deepse
 sudo systemd-analyze verify admin/ops/*.service admin/ops/*.path llm/deepseek1214/ops/*.service admin/workers/hfworkers.slice
 HF_API_GID="$(id -g hf-api)" docker compose -f admin/workers/compose.yaml config --quiet
 sudo -u hf -H /src/llm/deepseek1214/data/build/.venv/bin/python -B -m pytest -p no:cacheprovider -q llm/deepseek1214/upstream/tests
-sudo -u hf -H /src/llm/deepseek1214/data/build/.venv/bin/python -B -m llm.deepseek1214.prepare validate tp4
+sudo -u hf -H /src/llm/deepseek1214/data/build/.venv/bin/python -B -m llm.deepseek1214.prepare validate tp4 --no-dcp
 for capacity in 32 48 64; do
   sudo -u hf -H /src/llm/deepseek1214/data/build/.venv/bin/python -B -m llm.deepseek1214.prepare validate tp8 --capacity "$capacity" || exit 1
 done
 ```
+
+以下是历史基线的检查范围。本次升级以对应提交的 CI 记录为准。
 
 云端已检查两套源码补丁可应用与重复验证、真实 Ignition 配方参数解析、uv 锁文件解析与安装预演、ShellCheck、systemd 用户模式静态检查、上游单测和本站离线测试。切换测试模拟 systemctl、runuser 和探针；网关测试使用本地 HTTP 模拟推理后端。云端是无目标 GPU 的 Debian 环境，未执行 Ubuntu 系统服务启动、完整 CUDA/Rust 构建、真实 1214 下载、模型导出、生产 HTTPS、真实推理或吞吐复测。系统级 systemd 验证需要真机管理员权限。上架后按手册逐项验证。
 

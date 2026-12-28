@@ -795,6 +795,8 @@ function paintHeader() {
   $("stamp").textContent = (paused ? "已暂停" : "更新于") + " " + clock(d.time);
   $("pause").innerHTML = icon(paused ? "play" : "pause", 15) + (paused ? "继续" : "暂停");
   $("action").innerHTML = page == "settings" ? icon("overview") + "返回总览" : icon("settings") + "调整参数";
+  if (d.mode === "tp4" && d.config.tp4.dcp)
+    $("meta").insertAdjacentHTML("beforeend", " " + badge("DCP 四卡分片", blue));
   const h = d.host,
     w = d.gpus.map((g) => g.power),
     watts = w.length && w.every((v) => v != null) ? w.reduce((a, b) => a + b, 0) : null;
@@ -1334,6 +1336,7 @@ function budget() {
           : "";
   const line = (k, v) => '<div class="pair line"><span>' + k + "</span><b>" + v + "</b></div>";
   $("budget").innerHTML =
+    (mode === "tp4" ? line("每组核心", c.dcp ? "DCP 四卡分片" : "标准") : "") +
     line("本模式并发上限", gatewayLimit(mode, draft) + " 路") +
     line("物理内存", fmt(d.host.total, 1) + " GiB") +
     line("缓存合计", fmt(cache) + " GiB") +

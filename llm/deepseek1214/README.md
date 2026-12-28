@@ -21,6 +21,12 @@
 | 选择 TP8 或双 TP4 | [基准与验收](RUNBOOK.md#6-用同一台机器选模式) | 同机同负载测冷暖、并发、p95 和稳定性，保留脱敏结果 |
 | 失败恢复 | [维护与恢复](#维护与恢复) | 旧配置可读，原模式和鉴权探测恢复，确认没有残留维护任务 |
 
+## 0.7.11 兼容范围
+
+[源码清单](sources.py)固定 NVIDIA 发布版、改名后的 Blackwell Recipes 与定制 FlashInfer。站点补丁存放在 [patches](patches/)，保持 86KD 子模块只读。每次导出前校验检出的版本和补丁结果。切换前检查核心回执里的来源、补丁摘要、导出参数及卡序。更换构建输入后需要重新导出。
+
+双 TP4 的标准核心和实验性 DCP 核心各自独立。每组均为 16 路，DCP 在组内分片，两个实例之间不共享缓存。TP8 保留 32、48、64 路。见 [DCP 验收步骤](RUNBOOK.md#可选的双-tp4-dcp-验收)。
+
 ## 离线检查
 
 在已检出本仓库的开发环境使用 Python 3.12。只初始化固定的 `upstream` 子模块，保留本地修改。权重目录仅记录版本，分片由真机脚本下载，切勿递归拉取全部子模块。
@@ -35,16 +41,17 @@ python3.12 -B -m unittest discover -s tests -v
 计划应显示相同的 1214 名称和 1 个 TP8 或 2 个 TP4 实例。首次校验配方时需要访问 GitHub 拉取固定源码。以下命令使用开发机缓存，跳过大体积 CUDA 子模块，不启动 GPU 服务。已有缓存与固定版本不符时先检查改动，再换空目录。
 
 ```bash
-src="${XDG_CACHE_HOME:-$HOME/.cache}/hf-1214/src"
+src="${XDG_CACHE_HOME:-$HOME/.cache}/hf-1214-v0.7.11/src"
 python3.12 -B -m llm.deepseek1214.sources "$src" --audit-only
 for capacity in 32 48 64; do
   python3.12 -B -m llm.deepseek1214.prepare validate tp8 --capacity "$capacity" --src "$src" || exit 1
   ./llm/deepseek1214/start-tp8.sh --plan "$capacity" || exit 1
 done
-python3.12 -B -m llm.deepseek1214.prepare validate tp4 --src "$src"
+python3.12 -B -m llm.deepseek1214.prepare validate tp4 --no-dcp --src "$src"
+./llm/deepseek1214/start-tp4.sh --plan --dcp
 ```
 
-四组校验都应返回 `deepseek-ai/DeepSeek-V4.1-Flash-1214` 与 [固定提交](weights/README.md)，并显示 TP8 的 32、48、64 路和 TP4 单实例的 16 路。已安装 Playwright 和 Chromium 时运行 `python3.12 -B tests/ui_check.py`。更多静态检查和上游测试见 [复测命令](REVIEW.md#可重复检查和边界)。测试中的网关使用临时端口，模型、systemd 和显卡由测试环境模拟。
+校验使用模拟 SM120 做 Ignition 容量规划。DCP 预览只核对命令和文件名，完整解析需服务器的 b12x 环境。四组标准校验都应返回 `deepseek-ai/DeepSeek-V4.1-Flash-1214` 与 [固定提交](weights/README.md)，并显示 TP8 的 32、48、64 路和 TP4 单实例的 16 路。已安装 Playwright 和 Chromium 时运行 `python3.12 -B tests/ui_check.py`。更多静态检查和上游测试见 [复测命令](REVIEW.md#可重复检查和边界)。测试中的网关使用临时端口，模型、systemd 和显卡由测试环境模拟。
 
 ## 真机只读检查
 

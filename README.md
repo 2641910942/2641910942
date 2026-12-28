@@ -24,6 +24,13 @@
 
 `data/`、模型配置和日志在实机安装时创建，由 Git 忽略。代码和服务脚本由 root 管理。不要在生产检出目录执行 `git clean -x`，这会清除被忽略的运行数据。
 
+## Hyperflare 0.7.11 候选版本
+
+当前升级分支以 `main` 的 [f1df816](https://github.com/2641910942/2641910942/commit/f1df8160f6417ccc7adbeffa15554a88075eb166) 为回退基线。硬件、1214 权重和默认并发保持原值。引擎、Recipes、FlashInfer 与站点补丁组成一套构建输入。旧核心需要保留给旧版，候选版本单独构建并重新导出。双 TP4 新增可选的 DCP 四卡分片，默认关闭。
+
+- [架构审查和待验风险](llm/deepseek1214/REVIEW.md#hyperflare-0711-架构复核)列出版本、补丁、看板和回滚边界。
+- 首次部署先阅读[上架手册](llm/deepseek1214/RUNBOOK.md)。现有服务升级先执行[版本隔离与回退](llm/deepseek1214/RUNBOOK.md#版本隔离与回退)。通过 GitHub Actions 后仍要在目标机验收两套核心。
+
 ## 操作入口
 
 已有 1214 普通权重目录时，先按[手工导入说明](llm/deepseek1214/weights/README.md)核验再导出。已有员工数据的服务器升级前，先按[授权数据升级](admin/README.md#授权数据升级)核对已停用名单和配套备份。

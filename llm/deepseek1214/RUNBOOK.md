@@ -71,11 +71,13 @@ mountpoint -q /src
 test -z "$(find /src -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit)"
 cd /src
 umask 022
-git init -b main
+# 仅在空白验收机上检出此候选分支。生产部署使用单独审核的提交。
+branch=upgrade/hyperflare-0.7.11
+git init -b "$branch"
 git remote add origin https://github.com/2641910942/2641910942.git
-git fetch origin main
+git fetch origin "$branch"
 git merge --ff-only FETCH_HEAD
-git branch --set-upstream-to=origin/main main
+git branch --set-upstream-to="origin/$branch" "$branch"
 git submodule update --init -- llm/deepseek1214/upstream
 git rev-parse HEAD
 git submodule status
@@ -91,6 +93,15 @@ sudo -u hf -H ./llm/deepseek1214/start-tp8.sh --check
 ```
 
 如果账号已存在，先核对用户组、HOME 和目录权限，不要复用其他应用的账号。若无 render 组，先核对驱动设备的实际所属组。确保根目录和代码目录 root 持有、服务用户 hf、hf-api 和安装面板后的 hf-panel、hf-staff 可穿越并读取代码、不能改写代码。私有仓库使用已授权的 Git 凭据。不要在命令行嵌入 token。上面的检查要求 GPU 空闲且主机内存足够，只检查配置和空闲状态。
+
+### 版本隔离与回退
+
+本分支仅用于候选验证。生产服务使用固定路径 `/src`。同机切换须在获准维护窗口排空任务、停止相关服务、保留完整快照。不得将两个版本同时绑定到相同的服务、设备、端口和数据根。
+
+1. 记录原提交、子模块、驱动、启动配置及当前模式。备份 `config/settings.json`、服务单元、管理数据和本机签名资料，保持原有权限。核对空间能同时保留两套构建与核心。
+2. 将模型 `data/` 中原 `src/`、`build/`、`cores/` 及 `.cache/flare/cores/` 分别归档到受保护的位置，连同 JSON 回执保留。新旧环境使用原绝对路径分时恢复。保留已经校验的权重、Hub 快照和授权资料。构建命令会拒绝直接覆盖异版源码。
+3. 在干净的构建目录执行第 3、4 节。先验标准 TP4 和 TP8，再评估 DCP。检查模型身份、鉴权、SSE、问答质量和长请求。正式切换前确定当前版本支持的回退核心可用。
+4. 若候选验收失败，停止候选服务，保留现场，恢复原提交、对应子模块、原构建目录、核心与回执、原配置及服务单元。按第 7 节检查原模式和网关。不要仅改核心文件名或篡改回执。保留升级期间产生的授权变更和用量，避免回退旧库复活已撤销的 Key。
 
 ## 3. 构建并取得 1214
 
@@ -138,9 +149,9 @@ cd /src
 sudo systemd-run --wait --collect --pipe --uid=hf --setenv=HOME=/src/llm/deepseek1214/data \
   --working-directory="$PWD" -p LimitNOFILE=65536 -p LimitMEMLOCK=infinity "$PWD/llm/deepseek1214/export.sh" tp8
 sudo systemd-run --wait --collect --pipe --uid=hf --setenv=HOME=/src/llm/deepseek1214/data \
-  --working-directory="$PWD" -p LimitNOFILE=65536 -p LimitMEMLOCK=infinity "$PWD/llm/deepseek1214/export.sh" tp4
+  --working-directory="$PWD" -p LimitNOFILE=65536 -p LimitMEMLOCK=infinity "$PWD/llm/deepseek1214/export.sh" tp4 --no-dcp
 sudo -u hf -H python3 -B -m llm.deepseek1214.prepare verify tp8
-sudo -u hf -H python3 -B -m llm.deepseek1214.prepare verify tp4
+sudo -u hf -H python3 -B -m llm.deepseek1214.prepare verify tp4 --no-dcp
 ```
 
 TP4 在第一组四卡上调优，两组同型号对称四卡复用一份 TP4 核心，必须分别验证性能。拓扑不对称或某组明显退化时暂停验收。TP8 使用全部八卡调优。调整卡序或导出参数时，如目标路径已有文件，先归档对应核心和 JSON，再重新导出。不可互换文件或只改后缀。不要在失败时跳过签名和校验。正式上线前记录驱动、CUDA、固件、仓库提交、核心散列及拓扑。保留已知可用版本，升级前做离机备份。
@@ -153,8 +164,9 @@ TP4 在第一组四卡上调优，两组同型号对称四卡复用一份 TP4 �
 |---|---|---:|---:|
 | TP8 64 路，默认 | `-tp8-c64.safetensors` | 320 / 112 | 240 |
 | TP8 48 路 | `-tp8-c48.safetensors` | 320 / 112 | 240 |
-| TP8 32 路，兼容旧版 | `-tp8.safetensors` | 256 / 96 | 160 |
+| TP8 32 路，沿用旧文件名，需重新导出 | `-tp8.safetensors` | 256 / 96 | 160 |
 | 双 TP4，每组 16 路 | `-tp4.safetensors` | 128 / 64 | 80 |
+| 双 TP4 实验性 DCP，每组 16 路 | `-tp4-dcp4.safetensors` | 128 / 64 | 80 |
 
 若 64 路无法导出、启动或满足稳定性要求，先排查日志、驱动和并行拓扑，再按需试 48 或 32 路。每次导出前确认至少剩 1600 GiB。以下以 48 路为例，机器须空闲。
 
@@ -185,6 +197,22 @@ with (s.ROOT / "control.lock").open("a") as lock:
 PYCONFIG
 sudo -u hf -H ./llm/deepseek1214/start-tp8.sh --check
 ```
+
+### 可选的双 TP4 DCP 验收
+
+DCP 默认关闭。先按第 4 节导出并验证标准 TP4，保留它作回退。仅在空闲主机、同组四卡 PCIe P2P 验证通过、导出空间足够时运行以下命令。第一步只预览，第二步使用构建环境验证真实 b12x 能力。任何一步失败都要停在当前步骤。
+
+```bash
+cd /src
+./llm/deepseek1214/start-tp4.sh --plan --dcp
+sudo -u hf -H /src/llm/deepseek1214/data/build/.venv/bin/python -B -m llm.deepseek1214.prepare validate tp4 --dcp
+sudo systemd-run --wait --collect --pipe --uid=hf --setenv=HOME=/src/llm/deepseek1214/data \
+  --working-directory="$PWD" -p LimitNOFILE=65536 -p LimitMEMLOCK=infinity "$PWD/llm/deepseek1214/export.sh" tp4 --dcp
+sudo -u hf -H python3 -B -m llm.deepseek1214.prepare verify tp4 --dcp
+sudo -u hf -H python3 -B -m llm.deepseek1214.prepare verify tp4 --no-dcp
+```
+
+导出不会自动启用 DCP。先运行标准核心，再从看板选择双 TP4 的 DCP 核心并查看变更摘要。按第 6 节分别对两组测短请求、32K、256K 和 1M 的检索正确率、首字 p95、缓存余量、吞吐和错误率。验证多轮对话及工具调用。逐级放量，发现质量退化或异常时切回标准核心。DCP 不适用于 TP8。
 
 ## 5. 服务和客户端
 
