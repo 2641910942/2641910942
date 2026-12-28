@@ -8,9 +8,11 @@
 
 - 桌面使用固定导航栏，平板改为窄导航栏。手机上点标题旁的菜单按钮打开抽屉，选择页面后自动关闭，也可以按 Esc 返回。
 - 时间范围、并行模式和客户端示例采用分段按钮。选中项有勾选标识，页面支持键盘焦点和减少动画的系统偏好。宽表格可在表格内横向滚动。
-- 下载 [index.html](index.html) 可离线体验新版。GitHub Actions 每次通过浏览器测试后，都会在该次运行的 Artifacts 中保留 `dashboard-previews` 预览包 14 天。截图来自模拟数据，旧版操作图仅供对照。
+- 下载 [index.html](index.html) 可离线体验新版。GitHub Actions 每次通过浏览器测试后，都会在该次运行的 Artifacts 中保留 `dashboard-previews` 预览包 14 天。截图均来自本地模拟服务。
 
-![浅色推理总览，使用模拟数据](preview.png)
+[手机总览](mobile.png) · [附加模型只读总览](readonly.png)
+
+![Material Design 3 推理总览，使用模拟数据](preview.png)
 
 ![浅色参数页，使用模拟数据](settings.png)
 
