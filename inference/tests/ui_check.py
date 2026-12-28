@@ -32,6 +32,8 @@ def live(server):
 
 
 def navigate(page, tab):
+    # The responsive navigation only becomes visible after the first state response.
+    expect(page.locator("#app")).to_be_visible()
     compact = page.locator("#openNav").is_visible()
     if compact:
         page.click("#openNav")
@@ -63,6 +65,8 @@ def check_layout(page):
         else:
             expect(page.locator(".side")).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+        assert page.locator("#meta span:last-child").evaluate(
+            "el => el.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight))")
         if width == 1024:
             preview(page, "rail")
         if width == 390:

@@ -112,7 +112,8 @@ main{margin-left:var(--drawer);padding:24px 28px;max-width:1860px}
 header{margin-bottom:24px;gap:16px}
 header>div{min-width:0}
 header .flex{flex-wrap:wrap;gap:12px}
-header .sub{margin-top:6px;overflow-wrap:anywhere;line-height:2}
+header .sub{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;margin-top:8px;overflow-wrap:anywhere}
+#meta span:last-child{white-space:nowrap}
 header .actions{flex-shrink:0}
 #status{display:inline-flex;gap:6px;flex-wrap:wrap}
 #stamp{margin-right:8px}
@@ -819,13 +820,13 @@ function paintHeader() {
       ? badge(d.stale ? "数据过期" : managed ? "数据异常" : "未连接", "#bd2945")
       : badge(dot(mint) + (managed ? "运行中" : "已连接"));
   $("status").innerHTML = (demo ? badge("模拟数据", gold) + " " : "") + status;
-  $("meta").innerHTML =
-    esc(d.profile.model) +
-    "　" +
-    (managed ? badge(d.mode === "tp8" ? "TP8 · 单实例" : d.mode === "tp4" ? "双 TP4" : "未连接", blue)
-      : badge("只读 · 主机资源共享", violet)) +
-    "　" +
-    (d.gpus.length ? d.gpus.length + " × RTX PRO 6000D" : "GPU 未采集");
+  const modelName = document.createElement("span"), gpuLabel = document.createElement("span");
+  modelName.textContent = d.profile.model;
+  gpuLabel.textContent = d.gpus.length ? d.gpus.length + " × RTX PRO 6000D" : "GPU 未采集";
+  const modeLabel = d.mode === "tp8" ? "TP8 · 单实例" : d.mode === "tp4" ? "双 TP4" : "未连接";
+  $("meta").innerHTML = managed ? badge(modeLabel, blue) : badge("只读 · 主机资源共享", violet);
+  $("meta").prepend(modelName);
+  $("meta").append(gpuLabel);
   $("stamp").textContent = (paused ? "已暂停" : "更新于") + " " + clock(d.time);
   $("pause").setAttribute("aria-pressed", String(paused));
   $("pause").innerHTML = icon(paused ? "play" : "pause", 15) + (paused ? "继续" : "暂停");
