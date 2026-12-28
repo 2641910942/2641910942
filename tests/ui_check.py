@@ -34,6 +34,8 @@ def live(server):
 
 
 def navigate(page, tab):
+    # The responsive navigation only becomes visible after the first state response.
+    expect(page.locator("#app")).to_be_visible()
     compact = page.locator("#openNav").is_visible()
     if compact:
         page.click("#openNav")
@@ -65,6 +67,8 @@ def check_layout(page):
         else:
             expect(page.locator(".side")).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+        assert page.locator("#meta span:last-child").evaluate(
+            "el => el.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight))")
         if width == 1024:
             preview(page, "rail")
         if width == 390:
@@ -260,6 +264,7 @@ def employee(page, tmp):
         page.click('[data-period="month"]')
         expect(page.locator("#stats")).to_contain_text("7,312")
         assert "Other Employee" not in page.content()
+        expect(page.locator("#summary")).to_have_attribute("data-online", "false")
         preview(page, "staff-mobile")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.set_viewport_size({"width": 1512, "height": 1080})

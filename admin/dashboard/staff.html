@@ -114,6 +114,7 @@ i{display:inline-block;width:10px;height:10px;border-radius:8px;background:var(-
 .out{background:var(--mint)}
 #bars i{width:72%;margin:0;border-radius:4px}
 #summary{color:var(--on-primary-container);background:var(--primary-container);border-radius:10px;padding:6px 12px;font-size:.8125rem;font-weight:500}
+#summary[data-online=false]{background:var(--warning-container);color:var(--gold)}
 #detail,#errors{font-size:.8125rem}
 #errors{margin-top:8px}
 #fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:20px 0}
@@ -239,6 +240,7 @@ function draw(data) {
   $("start").textContent=data.start;
   $("end").textContent=data.end===data.start?"":data.end;
   $("errors").textContent=`429 限流 ${u.rejected} 次 · 中断 ${u.incomplete} 次 · 缺少用量回执 ${u.missing} 次`;
+  $("summary").dataset.online=String(Boolean(online));
   $("summary").textContent=online?`运行 ${l.active||0} · 借用 ${l.borrowed||0} · 排队 ${l.waiting||0}`:"网关离线";
   $("rule").textContent=`基础并发 ${r.base} · ${r.borrow?"空闲时最多 "+r.burst+" 路":"共享关闭"} · 最多排队 ${r.queue} 路${data.synced?"":" · 配额等待网关确认"}`;
   $("api").textContent=data.api;
