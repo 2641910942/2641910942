@@ -5,45 +5,146 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>个人 API 工作台</title>
 <style>
+/* Material 3, light scheme. Embedded so demo and private pages stay offline. */
+:root {
+  color-scheme:light;
+  --primary:#00695e; --on-primary:#fff;
+  --primary-container:#b8f2e4; --on-primary-container:#004d44;
+  --secondary-container:#d5e8e2; --on-secondary-container:#163e38;
+  --surface:#f5f9f7; --surface-bright:#fff; --surface-low:#eef4f1;
+  --surface-container:#e8efec; --surface-high:#e2eae7;
+  --ink:#15201e; --muted:#43524f; --outline:#6d7d79; --edge:#d5e0dc;
+  --mint:#00695e; --blue:#285ea7; --violet:#6552a0; --gold:#854a00;
+  --error:#a52827; --error-container:#ffdad6; --warning-container:#ffedcf;
+  --font:Roboto,"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  --mono:ui-monospace,"SFMono-Regular",Consolas,monospace;
+  --gap:16px; --inset:24px;
+}
 *{box-sizing:border-box}
-body{margin:0;background:#f4f7fb;color:#142238;font:14px/1.6 system-ui,"Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
-main{max-width:1100px;margin:auto;padding:36px 24px}
-h1,h2,p{margin:0}
-h1{font-size:25px;letter-spacing:.03em}
-h2{font-size:17px}
-p,small,label{color:#53657c;font-size:13px}
-small{display:block;margin:6px 0}
-button,a{cursor:pointer;text-decoration:none;font:inherit;display:inline-block;border-radius:8px;border:1px solid #dbe4ed;color:#31475e;background:white;padding:7px 15px}
-button:hover,a:hover{border-color:#007869}
-button:disabled{opacity:.52;cursor:default}
-.primary,button[aria-pressed=true]{background:#007869;color:white;border-color:#007869}
-section,#login{padding:24px;background:#fff;border:1px solid #dfe6ef;border-radius:16px;box-shadow:0 3px 16px #233b5d05;margin:18px 0}
-#login{margin:14vh auto;max-width:400px;padding:32px}
-#login p{margin:18px 0 26px}
-#login a{display:block;text-align:center;padding:11px}
-.row{display:flex;align-items:center;gap:9px;flex-wrap:wrap;justify-content:space-between}
-.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:23px 0}
-.stats>div{background:#f5f8fc;padding:14px;border-radius:10px}
-strong{font-size:clamp(19px,2vw,27px);display:block;line-height:1.3}
-#bars{display:flex;align-items:flex-end;gap:6px;height:150px;border-bottom:1px solid #dfe6ef;margin:10px 0 5px}
-#bars button{display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;flex:1;min-width:0;max-width:64px;padding:0;border:none;background:none;border-radius:3px}
-#bars button:hover,#bars button:focus{background:#edf3fa}
-i{display:inline-block;width:10px;height:10px;border-radius:3px;background:#467ccf;margin-right:4px}
-.out{background:#00927e}
-#bars i{width:72%;margin:0;border-radius:2px}
-#fields{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:20px 0}
-code,#secret{overflow-wrap:anywhere;display:block;padding:10px 12px;border-radius:8px;font:14px/1.6 monospace;background:#f2f6fb;margin-top:6px}
-#issued{padding:14px;background:#fffaed;border-radius:10px;margin-top:16px}
-#issued b,#err{color:#96450b}
-#secret{background:white;margin-bottom:10px;user-select:all}
-#err{margin-bottom:10px}
-#name{overflow-wrap:anywhere}
-#summary{color:#007869}
 [hidden]{display:none!important}
-@media(max-width:710px){
-main{padding:18px 12px}section{padding:15px}h1{font-size:20px}
-.stats{grid-template-columns:1fr 1fr;gap:7px;margin:15px 0}.stats>div{padding:10px}
-#fields{grid-template-columns:1fr}button{padding:6px 10px}#bars{gap:1px}small,p{font-size:12px}
+body{margin:0;background:var(--surface);color:var(--ink);font:400 .875rem/1.5 var(--font);font-variant-numeric:tabular-nums}
+h1,h2,h3,p{margin:0}
+h1,h2,h3{text-wrap:balance;font-weight:500}
+h1{font-size:1.75rem;line-height:1.3}
+h2{font-size:1.125rem;line-height:1.4}
+p{overflow-wrap:anywhere;text-wrap:pretty}
+small,.sub{font-size:.8125rem;line-height:1.55;color:var(--muted)}
+svg{flex:none;vertical-align:middle}
+.brandMark{width:40px;height:40px;display:inline-grid;place-items:center;background:var(--primary);color:var(--on-primary);border-radius:14px;flex:none}
+.brandMark svg{width:28px;height:28px}
+button,input,select,a{font:inherit;color:inherit;accent-color:var(--primary);touch-action:manipulation}
+button,select,a{cursor:pointer}
+button,a{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  min-height:40px;padding:0 18px;border-radius:999px;border:1px solid var(--outline);
+  color:var(--primary);background:transparent;font-weight:500;
+  white-space:nowrap;text-decoration:none;transition:background-color 160ms,box-shadow 160ms
+}
+button:hover,a:hover{background:var(--surface-container)}
+button:active,a:active{background:var(--secondary-container)}
+.primary{background:var(--primary);color:var(--on-primary);border-color:transparent}
+.primary:hover{background:#00594f;box-shadow:0 1px 3px #183c3438}
+.primary:active{background:#004d44;box-shadow:none}
+.ghost{border:0;padding:0 12px;color:var(--primary)}
+.ghost:hover{background:#00695e10}
+button:disabled{color:#58635f;background:#e4eae7;border-color:transparent;box-shadow:none;cursor:not-allowed}
+:focus-visible{outline:3px solid var(--primary);outline-offset:3px}
+input::placeholder{color:#55645f;opacity:1}
+input:not([type=checkbox],[type=range]),select{
+  min-width:0;max-width:100%;min-height:48px;padding:10px 13px;background:transparent;
+  border:1px solid var(--outline);border-radius:8px
+}
+input:not([type=checkbox],[type=range]):focus,select:focus{
+  border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary);outline:none
+}
+input[type=checkbox]{width:20px;height:20px;margin:0;cursor:pointer}
+input[type=range]{width:100%;height:36px;cursor:pointer;margin:4px 0 12px}
+.row,.flex,.wide,.pair,.actions,.label{display:flex;align-items:center;gap:10px;min-width:0}
+.wide,.pair{justify-content:space-between}
+.wide,.actions{flex-wrap:wrap}
+.actions{gap:8px}
+#login{margin:clamp(28px,13vh,152px) auto 24px;padding:32px;width:min(440px,calc(100% - 32px));border-radius:28px;background:var(--surface-bright)}
+#login h1{margin:18px 0 8px}
+#login input,#login button,#login a{width:100%;margin-top:16px;min-height:48px}
+#login .note{overflow-wrap:anywhere}
+#authErr,#err{color:var(--error)}
+.tabs,#periods{display:inline-flex;max-width:100%;padding:0;gap:0}
+.tabs button,#periods button{
+  border-radius:0;background:transparent;padding:0 14px;font-size:.8125rem;
+  color:var(--muted);border-color:var(--outline);min-height:38px;gap:5px
+}
+:is(.tabs,#periods) button:first-child{border-radius:28px 0 0 28px}
+:is(.tabs,#periods) button:last-child{border-radius:0 28px 28px 0}
+:is(.tabs,#periods) button+button{margin-left:-1px}
+:is(.tabs,#periods) button:hover{background:var(--surface-low)}
+.tabs .on,#periods button[aria-pressed=true]{background:var(--secondary-container);color:var(--on-secondary-container);font-weight:600}
+:is(.tabs .on,#periods button[aria-pressed=true])::before{content:"";width:9px;height:5px;border:solid currentColor;border-width:0 0 2px 2px;transform:translateY(-1px) rotate(-45deg)}
+:is(.tabs,#periods) button:focus-visible{z-index:1}
+@media(max-width:700px){
+  :root{--gap:12px;--inset:16px}
+  h1{font-size:1.4375rem}h2{font-size:1rem}
+  button,a{min-height:48px;padding-inline:14px}
+  input:not([type=checkbox],[type=range]),select{font-size:1rem}
+  .tabs button,#periods button{padding-inline:12px;min-height:46px}
+  #login{padding:24px}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+@media(forced-colors:active){button.on,button[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-4px}}
+main{max-width:1104px;margin:0 auto;padding:32px 24px}
+p,small,label{color:var(--muted)}
+small{display:block;margin:4px 0}
+#login p{margin:12px 0}
+.row{flex-wrap:wrap;justify-content:space-between}
+header{margin:0 0 28px}
+header .brandMark{width:48px;height:48px}
+header .flex{gap:16px}
+#name{overflow-wrap:anywhere;font-size:.8125rem}
+section{padding:var(--inset);background:var(--surface-bright);border-radius:24px;margin-bottom:var(--gap)}
+section h2{font-size:1.25rem}
+#range,#rule{margin-top:6px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:20px 0 24px;background:var(--surface-low);border-radius:18px}
+.stats>div{margin:16px 0;padding:0 20px;min-width:0}
+.stats>div+div{border-left:1px solid var(--edge)}
+.stats strong{font-size:1.875rem;line-height:1.3;font-weight:500;display:block;letter-spacing:-.025em;overflow-wrap:anywhere;margin-top:6px}
+#bars{display:flex;align-items:flex-end;gap:6px;height:168px;border-bottom:1px solid var(--edge);margin:16px 0 8px}
+#bars button{flex-direction:column;justify-content:flex-end;gap:0;height:100%;flex:1;min-width:0;max-width:64px;padding:0;border:none;border-radius:6px}
+#bars button:hover,#bars button:focus{background:var(--surface-container)}
+#bars button:focus-visible{outline-offset:0}
+i{display:inline-block;width:10px;height:10px;border-radius:8px;background:var(--blue);margin-right:6px}
+.out{background:var(--mint)}
+#bars i{width:72%;margin:0;border-radius:4px}
+#summary{color:var(--on-primary-container);background:var(--primary-container);border-radius:10px;padding:6px 12px;font-size:.8125rem;font-weight:500}
+#detail,#errors{font-size:.8125rem}
+#errors{margin-top:8px}
+#fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:20px 0}
+code{overflow-wrap:anywhere;display:block;color:var(--ink);padding:14px;border-radius:12px;font:.875rem/1.6 var(--mono);background:var(--surface-low);margin-top:6px}
+#keyInfo{overflow-wrap:anywhere}
+#issued{padding:18px;background:var(--warning-container);border-radius:18px;margin-top:16px}
+#issued b{color:var(--gold)}
+#issued button{margin:8px 4px 0 0}
+#secret{background:var(--surface-bright);user-select:all}
+#err:not(:empty){background:var(--error-container);border-radius:12px;padding:12px 16px;margin-bottom:14px}
+#home>p{font-size:.8125rem;line-height:1.7;padding-inline:4px}
+@media(max-width:800px){
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .stats>div:nth-child(3){border-left:0}
+  .stats>div{margin-block:12px;padding-inline:12px}
+  .stats strong{font-size:1.5rem}
+  #fields{grid-template-columns:minmax(0,1fr)}
+  main{padding:20px 12px}
+  header{margin-bottom:20px}
+  header .flex{gap:10px}
+  header .brandMark{width:36px;height:36px;border-radius:12px}
+  #bars{gap:2px}
+  #claim{width:100%}
+  #home #logout{border:0;padding-inline:4px}
+  #home h1{font-size:1.25rem}
+}
+@media(max-width:400px){
+  header .brandMark{display:none}
+  section h2{font-size:1.0625rem}
+  .stats small{font-size:.75rem}
+  .stats strong{font-size:1.3125rem}
 }
 </style>
 </head>
@@ -51,17 +152,18 @@ main{padding:18px 12px}section{padding:15px}h1{font-size:20px}
 <main>
 <p id="err" role="alert"></p>
 <div id="login" hidden>
+  <span class="brandMark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="3.4"><path d="M5 14v4m5.5-9v14M16 5v22m5.5-16v10M27 14v4"/></svg></span>
   <h1>个人 API 工作台</h1>
   <p>使用本企业的钉钉账号登录，领取专属 API Key，查看个人用量和可用并发。</p>
   <a class="primary" href="/staff/login">使用钉钉登录</a>
 </div>
 <div id="home" hidden>
   <header class="row">
-    <div><h1>个人 API 工作台</h1><p id="name"></p></div>
+    <div class="flex"><span class="brandMark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="3.4"><path d="M5 14v4m5.5-9v14M16 5v22m5.5-16v10M27 14v4"/></svg></span><div><h1>个人 API 工作台</h1><p id="name"></p></div></div>
     <button id="logout">退出登录</button>
   </header>
   <section>
-    <div class="row"><h2>我的用量</h2><div id="periods">
+    <div class="row"><h2>我的用量</h2><div id="periods" role="group" aria-label="统计周期">
       <button data-period="day">今天</button> <button data-period="week">本周</button> <button data-period="month">本月</button>
     </div></div>
     <p id="range"></p>
@@ -76,8 +178,8 @@ main{padding:18px 12px}section{padding:15px}h1{font-size:20px}
     <p id="rule"></p>
     <div id="fields"><label>API 地址 · Base URL<code id="api"></code></label><label>模型名称<code id="model"></code></label></div>
     <div class="row"><p id="keyInfo"></p><button class="primary" id="claim"></button></div>
-    <div id="issued" hidden>
-      <b>仅本次显示，请立即保存到安全的位置。</b>
+    <div id="issued" aria-labelledby="issuedHint" hidden>
+      <b id="issuedHint">仅本次显示，请立即保存到安全的位置。</b>
       <code id="secret"></code>
       <button id="copy">复制 Key</button> <button id="dismiss">已保存，隐藏</button>
     </div>

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from functools import partial
 import http.server
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -32,14 +33,65 @@ def live(server):
             server.shutdown()
 
 
+def navigate(page, tab):
+    compact = page.locator("#openNav").is_visible()
+    if compact:
+        page.click("#openNav")
+        expect(page.locator("#drawer")).to_be_visible()
+    button = page.locator(f'nav [data-nav="{tab}"]')
+    button.click()
+    expect(button).to_have_attribute("aria-current", "page")
+    if compact:
+        expect(page.locator("#drawer")).to_be_hidden()
+        expect(page.locator("#openNav")).to_have_attribute("aria-expanded", "false")
+
+
+def preview(page, name):
+    # Only screenshots of local fixtures, never a sign-in, secret or key dialog.
+    directory = os.getenv("DASHBOARD_PREVIEWS")
+    if directory:
+        assert not page.locator("dialog[open], #issued:visible, #login:visible").count()
+        assert not page.locator("input[type=password]").evaluate_all("nodes => nodes.some(n => n.value)")
+        page.screenshot(path=Path(directory) / (name + ".png"), full_page=True, animations="disabled")
+
+
+def check_layout(page):
+    expect(page.locator('#nav [aria-current="page"]')).to_have_text("推理总览")
+    preview(page, "overview")
+    for width in (1024, 768, 360, 390):
+        page.set_viewport_size({"width": width, "height": 900})
+        if width <= 760:
+            expect(page.locator("#openNav")).to_be_visible()
+        else:
+            expect(page.locator(".side")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+        if width == 1024:
+            preview(page, "rail")
+        if width == 390:
+            preview(page, "mobile")
+            page.click("#openNav")
+            expect(page.locator("#drawer")).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(page.locator("#openNav")).to_be_focused()
+            assert page.locator("#openNav").bounding_box()["height"] >= 48
+    page.set_viewport_size({"width": 1512, "height": 1080})
+    expect(page.locator("#nav")).to_be_visible()
+    page.click("#pause")
+    expect(page.locator("#pause")).to_have_attribute("aria-pressed", "true")
+    page.click("#pause")
+    expect(page.locator("#pause")).to_have_attribute("aria-pressed", "false")
+
+
 def demo(page):
     handler = partial(http.server.SimpleHTTPRequestHandler, directory=str(panel.HTML.parent))
     with live(http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)) as url:
         page.goto(url)
         assert "模拟数据" in page.inner_text("#status")
-        assert page.text_content(".side > :first-child") == "运行监控"
+        expect(page.locator(".brand b")).to_have_text("推理控制台")
+        check_layout(page)
         assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "light"
         page.click("#action")
+        preview(page, "settings")
         assert "243.2" in page.inner_text("#budget")
         assert page.input_value("#capacity") == page.input_value("#limit") == "64"
         page.select_option("#capacity", "48")
@@ -60,19 +112,25 @@ def demo(page):
         page.click("#review")
         page.click("#apply")
         assert "双 TP4" in page.inner_text("#meta")
-        page.click('nav [data-nav="trend"]')
+        navigate(page, "trend")
         page.click('[data-span="3600"]')
+        expect(page.locator('[data-span="3600"]')).to_have_attribute("aria-pressed", "true")
         with page.expect_download() as download:
             page.click("#csv")
         header, *rows = download.value.path().read_text().splitlines()
         assert header == "unix,prefill_tps,decode_tps,tcp,hit_pct,generated_tokens_total"
         assert rows and all(len(row.split(",")) == 6 for row in rows)
-        page.click('nav [data-nav="users"]')
+        navigate(page, "users")
+        preview(page, "queue")
         expect(page.locator("#admission")).to_contain_text("3 / 12")
         expect(page.locator("#admission")).to_contain_text("30002")
         page.fill("#search", "172.30")
         assert page.locator("#peers tr").count() == 3
-        page.click('nav [data-nav="access"]')
+        navigate(page, "company")
+        expect(page.locator("#companyList table")).to_be_visible()
+        preview(page, "company")
+        navigate(page, "access")
+        preview(page, "access")
         page.click("#addKey")
         page.fill("#keyName", "知识库问答")
         assert page.input_value("#clientSecret").startswith("sk-demo-")
@@ -113,7 +171,7 @@ def demo(page):
         assert "模拟测试" in page.inner_text("#lastCheck")
         page.set_viewport_size({"width": 390, "height": 844})
         for tab in ("overview", "trend", "users", "gpu", "settings", "company", "access"):
-            page.click(f'nav [data-nav="{tab}"]')
+            navigate(page, tab)
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), tab
         page.click("#addKey")
         assert page.evaluate("document.getElementById('keyEditor').scrollWidth <= innerWidth")
@@ -138,6 +196,7 @@ def admin(page, tmp):
             page.goto(url)
             page.click("#tryDemo")
             assert "模拟数据" in page.inner_text("#status")
+            page.click("#openNav")
             page.click("#backLogin")
             page.fill("#password", "bad")
             page.click("#signin button")
@@ -157,7 +216,7 @@ def admin(page, tmp):
                 page.click("#apply")
             assert response.value.status == 202
             assert s.read_json(s.JOB)["config"]["tp8"]["cache"] == 960
-            page.click('nav [data-nav="company"]')
+            navigate(page, "company")
             expect(page.locator("#companyList")).to_contain_text("员工 <运营>")
             page.select_option("#period", "week")
             expect(page.locator("#usageNote")).to_contain_text("1,455")
@@ -201,8 +260,10 @@ def employee(page, tmp):
         page.click('[data-period="month"]')
         expect(page.locator("#stats")).to_contain_text("7,312")
         assert "Other Employee" not in page.content()
+        preview(page, "staff-mobile")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.set_viewport_size({"width": 1512, "height": 1080})
+        preview(page, "personal")
         page.once("dialog", lambda dlg: dlg.accept())
         page.click("#claim")
         expect(page.locator("#secret")).to_contain_text("sk-dd-")
@@ -219,7 +280,7 @@ def gateway_ui(page):
         page.goto(f"http://127.0.0.1:{flow.console}")
         page.fill("#password", flow.admin)
         page.click("#signin button")
-        page.click('nav [data-nav="access"]')
+        navigate(page, "access")
         original = flow.api
         page.click("#addKey")
         page.fill("#keyName", "QA Agent")

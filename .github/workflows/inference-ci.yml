@@ -96,4 +96,13 @@ jobs:
           python -m pip install playwright==1.56.0
           python -m playwright install --with-deps --only-shell chromium
       - name: Test desktop, mobile, login and settings with local fixtures
+        env:
+          DASHBOARD_PREVIEWS: ${{ runner.temp }}/dashboard-previews
         run: python tests/ui_check.py
+      - name: Save preview images from local test fixtures
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dashboard-previews
+          path: ${{ runner.temp }}/dashboard-previews/*.png
+          if-no-files-found: error
+          retention-days: 14

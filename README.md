@@ -1,5 +1,7 @@
 # 公司模型推理与管理
 
+[Material Design 3 控制台](admin/dashboard/README.md#material-design-3-界面) · [下载离线演示](admin/dashboard/index.html)
+
 服务器将本仓库直接检出到 `/src`。共用的管理程序放在 `/src/admin`，每个模型在 `/src/llm` 下有独立目录。当前只启用 `DeepSeek-V4.1-Flash-1214`，支持单机 TP8 和双 TP4。
 
 ```text
